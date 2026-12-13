@@ -1,0 +1,723 @@
+# r8q Recovery Test (SIMULASYON) - tek dosyalik APK derleme is akisi
+# Kurulum: bu dosyayi deponuzda .github/workflows/build.yml olarak kaydedin.
+# Calistirma: GitHub > Actions > build > Run workflow. APK, "Artifacts" bolumunden iner.
+# Baska dosya gerekmez; uygulama kaynaklari asagida uretilir.
+#
+# ONEMLI: Uygulama imajin kodunu CALISTIRMAZ. Imaji okur, r8q ile temel uyumunu
+# denetler ve islevsiz bir recovery arayuzu SIMULE eder. "Uyumlu" sonucu,
+# imajin telefonda acilacagini garanti etmez.
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/build.yml"]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: XZ/LZMA kutuphanesi (TWRP ramdisk icin)
+        run: sudo apt-get update && sudo apt-get install -y libxz-java
+
+      - name: Kaynak - Manifest
+        run: |
+          mkdir -p app/src/r8q/test
+          cat > app/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="r8q.test" android:versionCode="1" android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+              <application android:label="r8q Recovery Test" android:largeHeap="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+      - name: Kaynak - ImageAnalyzer
+        run: |
+          cat > app/src/r8q/test/ImageAnalyzer.java <<'EOF'
+          package r8q.test;
+
+          import java.io.*;
+          import java.util.*;
+          import java.util.zip.*;
+          import org.tukaani.xz.LZMAInputStream;
+          import org.tukaani.xz.XZInputStream;
+
+          public class ImageAnalyzer {
+              public static final long PARTITION = 82694144L; // r8q recovery bolumu
+              private static final int MAX_IMAGE = 110 * 1024 * 1024;
+              private static final int MAX_RAMDISK = 220 * 1024 * 1024;
+
+              public static class Result {
+                  public String type = "Bilinmiyor";
+                  public String version = "";
+                  public final List<String> lines = new ArrayList<String>();
+                  public boolean failed = false;
+                  void ok(String s) { lines.add("[OK]    " + s); }
+                  void warn(String s) { lines.add("[UYARI] " + s); }
+                  void fail(String s) { lines.add("[HATA]  " + s); failed = true; }
+                  void info(String s) { lines.add("[BILGI] " + s); }
+              }
+
+              public static Result analyze(String name, InputStream in) throws IOException {
+                  Result r = new Result();
+                  byte[] img = extract(name.toLowerCase(Locale.US), new BufferedInputStream(in), r);
+                  if (img == null) { r.fail("Dosyada recovery imaji bulunamadi"); return r; }
+                  parse(img, r);
+                  return r;
+              }
+
+              // .img, .img.lz4, .zip veya Odin .tar/.tar.md5 icinden imaji cikarir
+              private static byte[] extract(String name, InputStream in, Result r) throws IOException {
+                  if (name.endsWith(".lz4")) return lz4(readAll(in, MAX_IMAGE), MAX_IMAGE);
+                  if (name.endsWith(".zip")) {
+                      ZipInputStream z = new ZipInputStream(in);
+                      for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                          if (isRecovery(e.getName())) {
+                              r.info("Zip icinden: " + e.getName());
+                              return extract(e.getName().toLowerCase(Locale.US), z, r);
+                          }
+                      }
+                      return null;
+                  }
+                  if (name.endsWith(".tar") || name.endsWith(".md5")) {
+                      DataInputStream d = new DataInputStream(in);
+                      byte[] h = new byte[512];
+                      while (true) {
+                          try { d.readFully(h); } catch (EOFException e) { return null; }
+                          if (h[0] == 0) return null;
+                          String entry = cstr(h, 0, 100);
+                          long size = tarSize(h);
+                          long padded = (size + 511) / 512 * 512;
+                          if (isRecovery(entry)) {
+                              if (size > MAX_IMAGE) throw new IOException("Imaj cok buyuk");
+                              byte[] data = new byte[(int) size];
+                              d.readFully(data);
+                              r.info("Tar icinden: " + entry);
+                              return entry.endsWith(".lz4") ? lz4(data, MAX_IMAGE) : data;
+                          }
+                          skipFully(d, padded);
+                      }
+                  }
+                  return readAll(in, MAX_IMAGE);
+              }
+
+              private static boolean isRecovery(String n) {
+                  String b = n.substring(n.lastIndexOf('/') + 1).toLowerCase(Locale.US);
+                  return b.startsWith("recovery") && (b.endsWith(".img") || b.endsWith(".img.lz4"));
+              }
+
+              private static long tarSize(byte[] h) {
+                  if ((h[124] & 0x80) != 0) { // GNU base-256
+                      long v = 0;
+                      for (int i = 125; i < 136; i++) v = (v << 8) | (h[i] & 255);
+                      return v;
+                  }
+                  String s = cstr(h, 124, 12).trim();
+                  return s.isEmpty() ? 0 : Long.parseLong(s, 8);
+              }
+
+              private static void parse(byte[] b, Result r) {
+                  if (b.length < 1660 || !"ANDROID!".equals(ascii(b, 0, 8))) {
+                      r.fail("Android boot/recovery imaji degil (ANDROID! imzasi yok)");
+                      return;
+                  }
+                  r.ok("ANDROID! imzasi");
+                  if (b.length <= PARTITION) r.ok("Boyut " + b.length + " <= " + PARTITION);
+                  else r.fail("Boyut " + b.length + " recovery bolumunden buyuk (" + PARTITION + ")");
+
+                  long ver = u32(b, 40);
+                  if (ver != 2) {
+                      r.fail("Boot header v" + ver + " (r8q recovery v2 bekler)");
+                      return;
+                  }
+                  r.ok("Boot header v2");
+                  long kSize = u32(b, 8), rdSize = u32(b, 16), second = u32(b, 24);
+                  long page = u32(b, 36), dtbo = u32(b, 1632), dtb = u32(b, 1648);
+                  if (page != 4096) { r.fail("Sayfa boyutu " + page + " (4096 olmali)"); return; }
+                  r.ok("Sayfa boyutu 4096");
+                  String board = cstr(b, 48, 16);
+                  r.info("Board adi: " + (board.isEmpty() ? "(bos)" : board));
+
+                  long kOff = page;
+                  long rdOff = kOff + align(kSize, page);
+                  long secOff = rdOff + align(rdSize, page);
+                  long dtboOff = secOff + align(second, page);
+                  long dtbOff = dtboOff + align(dtbo, page);
+                  if (kSize == 0 || dtbOff + dtb > b.length) {
+                      r.fail("Bolumler dosyaya sigmiyor: imaj eksik veya bozuk");
+                      return;
+                  }
+                  checkKernel(Arrays.copyOfRange(b, (int) kOff, (int) (kOff + kSize)), r);
+
+                  if (dtb == 0) r.fail("DTB yok");
+                  else if (contains(b, (int) dtbOff, (int) (dtbOff + dtb), "qcom,kona"))
+                      r.ok("DTB Snapdragon 865 (kona) icin");
+                  else r.fail("DTB icinde qcom,kona yok (baska islemci; Exynos modelleri desteklenmez)");
+
+                  if (dtbo > 0) r.ok("recovery_dtbo mevcut");
+                  else r.warn("recovery_dtbo yok");
+
+                  if (rdSize == 0) r.fail("Ramdisk yok");
+                  else checkRamdisk(Arrays.copyOfRange(b, (int) rdOff, (int) (rdOff + rdSize)), r);
+
+                  if ("AVBf".equals(ascii(b, b.length - 64, 4))) r.info("AVB alt bilgisi var");
+                  r.info("Ozel recovery icin bootloader kilidi acik olmali");
+              }
+
+              private static void checkKernel(byte[] k, Result r) {
+                  try {
+                      if (k.length > 20 && "UNCOMPRESSED_IMG".equals(ascii(k, 0, 16)))
+                          k = Arrays.copyOfRange(k, 20, k.length);
+                      else if ((k[0] & 255) == 0x1f && (k[1] & 255) == 0x8b)
+                          k = head(new GZIPInputStream(new ByteArrayInputStream(k)), 64);
+                      else if (isLz4(k)) k = lz4(k, 64);
+                      if (k.length >= 60 && "ARMd".equals(ascii(k, 56, 4))) r.ok("Cekirdek ARM64");
+                      else r.warn("Cekirdek bicimi taninamadi; ARM64 dogrulanamadi");
+                  } catch (Exception e) {
+                      r.warn("Cekirdek acilamadi: " + e.getMessage());
+                  }
+              }
+
+              private static void checkRamdisk(byte[] rd, Result r) {
+                  Map<String, String> props = new HashMap<String, String>();
+                  boolean twres = false, fox = false, recovery = false;
+                  try {
+                      InputStream in;
+                      if ((rd[0] & 255) == 0x1f && (rd[1] & 255) == 0x8b)
+                          in = new GZIPInputStream(new ByteArrayInputStream(rd));
+                      else if ((rd[0] & 255) == 0xfd && rd[1] == '7')
+                          in = new XZInputStream(new ByteArrayInputStream(rd), 262144);
+                      else if (rd[0] == 0x5d && rd[1] == 0)
+                          in = new LZMAInputStream(new ByteArrayInputStream(rd), 262144);
+                      else if (isLz4(rd))
+                          in = new ByteArrayInputStream(lz4(rd, MAX_RAMDISK));
+                      else if (rd.length > 6 && "070701".equals(ascii(rd, 0, 6)))
+                          in = new ByteArrayInputStream(rd);
+                      else { r.warn("Ramdisk sikistirmasi desteklenmiyor"); return; }
+
+                      DataInputStream d = new DataInputStream(new BufferedInputStream(in));
+                      byte[] h = new byte[110];
+                      long total = 0;
+                      int files = 0;
+                      while (true) {
+                          int first = d.read();
+                          if (first < 0) break;
+                          if (first == 0) continue; // birlestirilmis arsivler arasi dolgu
+                          h[0] = (byte) first;
+                          d.readFully(h, 1, 109);
+                          if (!"070701".equals(ascii(h, 0, 6))) break;
+                          int size = hex(h, 54), nameLen = hex(h, 94);
+                          if (size < 0 || nameLen < 1 || nameLen > 4096) break;
+                          total += size;
+                          if (total > MAX_RAMDISK) break;
+                          byte[] n = new byte[nameLen];
+                          d.readFully(n);
+                          skipFully(d, pad(110 + nameLen));
+                          String name = cstr(n, 0, nameLen);
+                          if (name.startsWith("./")) name = name.substring(2);
+                          if (name.startsWith("/")) name = name.substring(1);
+                          String low = name.toLowerCase(Locale.US);
+                          if (low.startsWith("twres/")) twres = true;
+                          if (low.startsWith("ffiles/") || low.contains("orangefox")
+                                  || low.endsWith("/foxstart.sh")) fox = true;
+                          if (low.endsWith("bin/recovery")) recovery = true;
+                          boolean isProp = (low.endsWith("prop.default") || low.endsWith("default.prop")
+                                  || low.endsWith("build.prop")) && size < 1024 * 1024;
+                          if (isProp) {
+                              byte[] data = new byte[size];
+                              d.readFully(data);
+                              for (String line : new String(data, "UTF-8").split("\n")) {
+                                  int eq = line.indexOf('=');
+                                  if (eq > 0 && !line.startsWith("#"))
+                                      props.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+                              }
+                          } else {
+                              skipFully(d, size);
+                          }
+                          skipFully(d, pad(size));
+                          if (!"TRAILER!!!".equals(name)) files++;
+                      }
+                      if (files == 0) { r.warn("Ramdisk icinde dosya okunamadi"); return; }
+                      r.ok("Ramdisk acildi (" + files + " dosya)");
+                  } catch (Exception e) {
+                      r.warn("Ramdisk tam okunamadi: " + e.getMessage());
+                  }
+
+                  if (fox) r.type = "OrangeFox";
+                  else if (twres) r.type = "TWRP";
+                  else if (recovery) r.type = "Stock Recovery";
+                  r.info("Recovery turu (tahmin): " + r.type);
+                  String v = props.get("ro.twrp.version");
+                  if (v != null) { r.version = v; r.info("Surum: " + v); }
+
+                  String devices = "";
+                  for (String key : new String[] {"ro.product.device", "ro.product.vendor.device",
+                          "ro.product.system.device", "ro.build.product"}) {
+                      if (props.containsKey(key)) devices += props.get(key) + " ";
+                  }
+                  devices = devices.trim();
+                  if (devices.isEmpty()) r.warn("Ramdisk cihaz kodu belirtmiyor");
+                  else if (devices.toLowerCase(Locale.US).contains("r8q")) r.ok("Cihaz kodu r8q");
+                  else r.fail("Imaj baska cihaz icin: " + devices);
+              }
+
+              private static boolean isLz4(byte[] b) {
+                  if (b.length < 8) return false;
+                  long m = u32(b, 0);
+                  return m == 0x184C2102L || m == 0x184D2204L;
+              }
+
+              // LZ4 legacy ve frame bicimleri; limit dolunca durur
+              static byte[] lz4(byte[] s, int limit) throws IOException {
+                  if (!isLz4(s)) throw new IOException("LZ4 imzasi yok");
+                  Out o = new Out(limit);
+                  int p = 4;
+                  if (u32(s, 0) == 0x184C2102L) {
+                      while (p + 4 <= s.length && !o.full()) {
+                          long n = u32(s, p);
+                          p += 4;
+                          if (n == 0x184C2102L) continue;
+                          if (n == 0 || n > s.length - p) break;
+                          block(s, p, (int) n, o);
+                          p += (int) n;
+                      }
+                  } else {
+                      int flg = s[p] & 255;
+                      p += 2 + ((flg & 8) != 0 ? 8 : 0) + ((flg & 1) != 0 ? 4 : 0) + 1;
+                      while (p + 4 <= s.length && !o.full()) {
+                          long raw = u32(s, p);
+                          p += 4;
+                          int n = (int) (raw & 0x7fffffffL);
+                          if (n == 0) break;
+                          if (n > s.length - p) throw new IOException("LZ4 blogu eksik");
+                          if ((raw & 0x80000000L) != 0) {
+                              for (int i = 0; i < n && !o.full(); i++) o.put(s[p + i]);
+                          } else block(s, p, n, o);
+                          p += n + ((flg & 16) != 0 ? 4 : 0);
+                      }
+                  }
+                  return Arrays.copyOf(o.data, o.size);
+              }
+
+              private static void block(byte[] s, int p, int len, Out o) throws IOException {
+                  int end = p + len;
+                  while (p < end && !o.full()) {
+                      int token = s[p++] & 255;
+                      int lit = token >>> 4;
+                      if (lit == 15) { int x; do { x = s[p++] & 255; lit += x; } while (x == 255); }
+                      for (int i = 0; i < lit && !o.full(); i++) o.put(s[p + i]);
+                      p += lit;
+                      if (p >= end || o.full()) return;
+                      int off = (s[p] & 255) | ((s[p + 1] & 255) << 8);
+                      p += 2;
+                      int match = token & 15;
+                      if (match == 15) { int x; do { x = s[p++] & 255; match += x; } while (x == 255); }
+                      match += 4;
+                      if (off == 0 || off > o.size) throw new IOException("Bozuk LZ4 verisi");
+                      for (int i = 0; i < match && !o.full(); i++) o.put(o.data[o.size - off]);
+                  }
+              }
+
+              private static class Out {
+                  byte[] data = new byte[65536];
+                  int size;
+                  final int limit;
+                  Out(int limit) { this.limit = limit; }
+                  boolean full() { return size >= limit; }
+                  void put(byte b) {
+                      if (size == data.length)
+                          data = Arrays.copyOf(data, (int) Math.min(limit, data.length * 2L));
+                      data[size++] = b;
+                  }
+              }
+
+              private static byte[] readAll(InputStream in, int max) throws IOException {
+                  ByteArrayOutputStream o = new ByteArrayOutputStream();
+                  byte[] buf = new byte[65536];
+                  for (int n; (n = in.read(buf)) > 0; ) {
+                      if (o.size() + n > max) throw new IOException("Dosya cok buyuk");
+                      o.write(buf, 0, n);
+                  }
+                  return o.toByteArray();
+              }
+
+              private static byte[] head(InputStream in, int n) throws IOException {
+                  byte[] b = new byte[n];
+                  new DataInputStream(in).readFully(b);
+                  return b;
+              }
+
+              private static void skipFully(DataInputStream d, long n) throws IOException {
+                  byte[] buf = new byte[65536];
+                  while (n > 0) {
+                      int c = d.read(buf, 0, (int) Math.min(n, buf.length));
+                      if (c < 0) throw new EOFException("Dosya erken bitti");
+                      n -= c;
+                  }
+              }
+
+              private static boolean contains(byte[] b, int from, int to, String s) {
+                  outer:
+                  for (int i = from; i + s.length() <= to; i++) {
+                      for (int j = 0; j < s.length(); j++) if (b[i + j] != s.charAt(j)) continue outer;
+                      return true;
+                  }
+                  return false;
+              }
+
+              private static long align(long n, long page) { return (n + page - 1) / page * page; }
+              private static int pad(int n) { return (4 - (n & 3)) & 3; }
+              private static int hex(byte[] b, int o) { return (int) Long.parseLong(ascii(b, o, 8), 16); }
+              private static long u32(byte[] b, int o) {
+                  return (b[o] & 255L) | (b[o + 1] & 255L) << 8 | (b[o + 2] & 255L) << 16 | (b[o + 3] & 255L) << 24;
+              }
+              private static String ascii(byte[] b, int o, int n) {
+                  char[] c = new char[n];
+                  for (int i = 0; i < n; i++) c[i] = (char) (b[o + i] & 255);
+                  return new String(c);
+              }
+              private static String cstr(byte[] b, int o, int max) {
+                  int n = 0;
+                  while (n < max && b[o + n] != 0) n++;
+                  return ascii(b, o, n);
+              }
+          }
+          EOF
+
+      - name: Kaynak - MainActivity
+        run: |
+          cat > app/src/r8q/test/MainActivity.java <<'EOF'
+          package r8q.test;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.widget.*;
+          import java.io.InputStream;
+
+          public class MainActivity extends Activity {
+              private TextView report;
+              private Button pick, start;
+              private EmulatorView emulator;
+              private View home;
+              private ImageAnalyzer.Result result;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 80, 40, 40);
+                  pick = new Button(this);
+                  pick.setText("IMG / ZIP / TAR sec");
+                  start = new Button(this);
+                  start.setText("Simulasyonu baslat");
+                  start.setEnabled(false);
+                  report = new TextView(this);
+                  report.setTypeface(Typeface.MONOSPACE);
+                  report.setTextSize(13);
+                  report.setText("r8q recovery imaji yukleyin.\n\nImaj calistirilmaz; yalnizca okunur.");
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(report);
+                  box.addView(pick);
+                  box.addView(start);
+                  box.addView(scroll);
+                  home = box;
+                  setContentView(home);
+
+                  pick.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");
+                          startActivityForResult(i, 1);
+                      }
+                  });
+                  start.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          emulator = new EmulatorView(MainActivity.this, result.type, result.version);
+                          setContentView(emulator);
+                      }
+                  });
+              }
+
+              @Override protected void onActivityResult(int code, int res, Intent data) {
+                  if (code != 1 || res != RESULT_OK || data == null) return;
+                  final Uri uri = data.getData();
+                  pick.setEnabled(false);
+                  start.setEnabled(false);
+                  report.setText("Inceleniyor...");
+                  new Thread() {
+                      public void run() {
+                          ImageAnalyzer.Result r = null;
+                          String text;
+                          try (InputStream in = getContentResolver().openInputStream(uri)) {
+                              String name = name(uri);
+                              r = ImageAnalyzer.analyze(name, in);
+                              StringBuilder s = new StringBuilder(name + "\n\n");
+                              for (String line : r.lines) s.append(line).append('\n');
+                              s.append(r.failed ? "\nSONUC: UYUMSUZ - simulasyon acilmaz."
+                                      : "\nSONUC: Temel denetimler gecti.\nBu, telefonda acilacagini garanti ETMEZ.");
+                              text = s.toString();
+                          } catch (Exception | OutOfMemoryError e) {
+                              r = null;
+                              text = "Okunamadi: " + e.getMessage();
+                          }
+                          final ImageAnalyzer.Result done = r;
+                          final String out = text;
+                          runOnUiThread(new Runnable() {
+                              public void run() {
+                                  result = done;
+                                  report.setText(out);
+                                  pick.setEnabled(true);
+                                  start.setEnabled(done != null && !done.failed);
+                              }
+                          });
+                      }
+                  }.start();
+              }
+
+              private String name(Uri uri) {
+                  try (Cursor c = getContentResolver().query(uri,
+                          new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                      if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+                  }
+                  return "recovery.img";
+              }
+
+              @Override public boolean onKeyDown(int key, KeyEvent e) {
+                  if (emulator != null && (key == KeyEvent.KEYCODE_VOLUME_UP
+                          || key == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+                      emulator.volume(key == KeyEvent.KEYCODE_VOLUME_UP ? -1 : 1);
+                      return true;
+                  }
+                  return super.onKeyDown(key, e);
+              }
+
+              @Override public void onBackPressed() {
+                  if (emulator == null) { super.onBackPressed(); return; }
+                  if (!emulator.back()) {
+                      emulator = null;
+                      setContentView(home);
+                  }
+              }
+          }
+          EOF
+
+      - name: Kaynak - EmulatorView
+        run: |
+          cat > app/src/r8q/test/EmulatorView.java <<'EOF'
+          package r8q.test;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.os.SystemClock;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          // Sanal ekran 1080x2400 (S20 FE). Hicbir sey yazmaz, silmez, calistirmaz.
+          public class EmulatorView extends View {
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final String type, version;
+              private final boolean stock;
+              private final int accent;
+              private final String[] items;
+              private final List<String> log = new ArrayList<String>();
+              private long boot = SystemClock.uptimeMillis(), job = 0;
+              private String page = null;
+              private int selected = 0;
+              private float scale = 1, left = 0, top = 0;
+
+              public EmulatorView(Context c, String type, String version) {
+                  super(c);
+                  this.type = type;
+                  this.version = version;
+                  stock = !type.equals("TWRP") && !type.equals("OrangeFox");
+                  accent = type.equals("OrangeFox") ? Color.rgb(240, 120, 30)
+                          : type.equals("TWRP") ? Color.rgb(0, 140, 200) : Color.rgb(230, 190, 40);
+                  items = stock
+                          ? new String[] {"Reboot system now", "Apply update from ADB",
+                              "Wipe data/factory reset", "Wipe cache partition", "Power off"}
+                          : new String[] {"Install", "Wipe", "Backup", "Restore",
+                              "Mount", "Settings", "Advanced", "Reboot"};
+                  setKeepScreenOn(true);
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                  c.drawColor(Color.BLACK);
+                  scale = Math.min(getWidth() / 1080f, getHeight() / 2400f);
+                  left = (getWidth() - 1080 * scale) / 2;
+                  top = (getHeight() - 2400 * scale) / 2;
+                  c.save();
+                  c.translate(left, top);
+                  c.scale(scale, scale);
+                  long t = SystemClock.uptimeMillis() - boot;
+                  if (t < 3500) splash(c, t);
+                  else {
+                      rect(c, 0, 0, 1080, 2400, stock ? Color.BLACK : Color.rgb(28, 30, 34));
+                      status(c);
+                      if (page != null) detail(c);
+                      else if (stock) stockMenu(c);
+                      else tiles(c);
+                  }
+                  text(c, "SIMULASYON - hicbir islem yapilmaz", 540, 2370, 36, Color.RED, true);
+                  c.restore();
+                  postInvalidateDelayed(50);
+              }
+
+              private void splash(Canvas c, long t) {
+                  text(c, "r8q", 540, 900, 150, Color.WHITE, true);
+                  text(c, type, 540, 1100, 90, accent, true);
+                  if (!version.isEmpty()) text(c, version, 540, 1190, 44, Color.GRAY, true);
+                  rect(c, 240, 1400, 840, 1416, Color.DKGRAY);
+                  rect(c, 240, 1400, 240 + 600 * Math.min(1f, t / 3500f), 1416, accent);
+              }
+
+              private void status(Canvas c) {
+                  String now = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+                  int cpu = 34 + (int) (SystemClock.uptimeMillis() / 3000 % 5);
+                  text(c, now + "   CPU " + cpu + " C   Pil 87% (sanal)", 40, 90, 40, Color.LTGRAY, false);
+                  if (!stock) {
+                      rect(c, 0, 130, 1080, 330, accent);
+                      text(c, type, 40, 250, 80, Color.WHITE, false);
+                  }
+              }
+
+              private void stockMenu(Canvas c) {
+                  text(c, "Android Recovery", 40, 220, 56, accent, false);
+                  text(c, "samsung/r8q (sanal)", 40, 290, 40, accent, false);
+                  text(c, "Ses tuslari: gezin   Dokun: sec", 40, 350, 36, Color.GRAY, false);
+                  for (int i = 0; i < items.length; i++) {
+                      float y = 450 + i * 130;
+                      if (i == selected) rect(c, 0, y, 1080, y + 110, accent);
+                      text(c, items[i], 40, y + 75, 48, i == selected ? Color.BLACK : Color.WHITE, false);
+                  }
+              }
+
+              private void tiles(Canvas c) {
+                  for (int i = 0; i < items.length; i++) {
+                      float x = 40 + (i % 2) * 510, y = 400 + (i / 2) * 420;
+                      rect(c, x, y, x + 490, y + 390, i == selected ? accent : Color.rgb(48, 52, 58));
+                      text(c, items[i], x + 245, y + 215, 60, Color.WHITE, true);
+                  }
+              }
+
+              private void detail(Canvas c) {
+                  text(c, page, 40, 450, 70, accent, false);
+                  float progress = job == 0 ? 0 : Math.min(1f, (SystemClock.uptimeMillis() - job) / 3000f);
+                  if (progress >= 1 && log.size() == 1) {
+                      log.add("Tamamlandi (sahte). Cihazda degisiklik yok.");
+                  }
+                  for (int i = 0; i < log.size(); i++)
+                      text(c, log.get(i), 40, 580 + i * 70, 38, Color.LTGRAY, false);
+                  rect(c, 40, 1500, 1040, 1540, Color.DKGRAY);
+                  rect(c, 40, 1500, 40 + 1000 * progress, 1540, accent);
+                  rect(c, 40, 1700, 1040, 1870, accent);
+                  text(c, "CALISTIR (sahte)", 540, 1808, 54, Color.WHITE, true);
+                  rect(c, 40, 1920, 1040, 2090, Color.rgb(60, 60, 66));
+                  text(c, "GERI", 540, 2028, 54, Color.WHITE, true);
+              }
+
+              private void open(int i) {
+                  selected = i;
+                  if (items[i].startsWith("Reboot")) {
+                      boot = SystemClock.uptimeMillis();
+                      selected = 0;
+                      return;
+                  }
+                  page = items[i];
+                  job = 0;
+                  log.clear();
+              }
+
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                  if (e.getAction() != MotionEvent.ACTION_UP) return true;
+                  if (SystemClock.uptimeMillis() - boot < 3500) return true;
+                  float x = (e.getX() - left) / scale, y = (e.getY() - top) / scale;
+                  if (page != null) {
+                      if (y >= 1700 && y <= 1870 && job == 0) {
+                          job = SystemClock.uptimeMillis();
+                          log.add("> " + page + " baslatildi...");
+                      } else if (y >= 1920 && y <= 2090) page = null;
+                  } else {
+                      for (int i = 0; i < items.length; i++) {
+                          float ix = stock ? 0 : 40 + (i % 2) * 510;
+                          float iy = stock ? 450 + i * 130 : 400 + (i / 2) * 420;
+                          float w = stock ? 1080 : 490, h = stock ? 110 : 390;
+                          if (x >= ix && x <= ix + w && y >= iy && y <= iy + h) { open(i); break; }
+                      }
+                  }
+                  invalidate();
+                  return true;
+              }
+
+              void volume(int step) {
+                  if (page == null) selected = (selected + step + items.length) % items.length;
+              }
+
+              boolean back() {
+                  if (page == null) return false;
+                  page = null;
+                  return true;
+              }
+
+              private void rect(Canvas c, float l, float t, float r, float b, int color) {
+                  p.setColor(color);
+                  c.drawRect(l, t, r, b, p);
+              }
+
+              private void text(Canvas c, String s, float x, float y, float size, int color, boolean center) {
+                  p.setColor(color);
+                  p.setTextSize(size);
+                  p.setTextAlign(center ? Paint.Align.CENTER : Paint.Align.LEFT);
+                  c.drawText(s, x, y, p);
+              }
+          }
+          EOF
+
+      - name: APK derle ve imzala
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          JAR="$ANDROID_HOME/platforms/$(ls "$ANDROID_HOME/platforms" | grep -E '^android-[0-9]+$' | sort -V | tail -1)/android.jar"
+          XZ=/usr/share/java/xz.jar
+          mkdir -p build/classes build/dex out
+          "$BT/aapt2" link -o build/unsigned.apk -I "$JAR" --manifest app/AndroidManifest.xml
+          javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR:$XZ" -d build/classes app/src/r8q/test/*.java
+          "$BT/d8" --min-api 26 --lib "$JAR" --output build/dex $(find build/classes -name '*.class') "$XZ"
+          (cd build/dex && zip -q ../unsigned.apk classes*.dex)
+          "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
+          # Her derlemede yeni test anahtari: guncellemeden once eski uygulamayi kaldirin
+          keytool -genkeypair -keystore build/debug.jks -storepass android -keypass android \
+            -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug"
+          "$BT/apksigner" sign --ks build/debug.jks --ks-pass pass:android --key-pass pass:android \
+            --out out/r8q-recovery-test.apk build/aligned.apk
+          "$BT/apksigner" verify out/r8q-recovery-test.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: r8q-recovery-test
+          path: out/r8q-recovery-test.apk
+          if-no-files-found: error
