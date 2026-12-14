@@ -254,6 +254,7 @@ jobs:
           CONFIG_PROC_FS=y
           CONFIG_SYSFS=y
           CONFIG_CONFIGFS_FS=y
+          CONFIG_MISC_FILESYSTEMS=y
           CONFIG_FUSE_FS=y
           CONFIG_OVERLAY_FS=y
           CONFIG_EXT4_FS=y
@@ -271,6 +272,7 @@ jobs:
           CONFIG_SQUASHFS_ZSTD=y
           CONFIG_VFAT_FS=y
           CONFIG_EXFAT_FS=y
+          CONFIG_NLS=y
           CONFIG_NLS_CODEPAGE_437=y
           CONFIG_NLS_ISO8859_1=y
           CONFIG_NLS_UTF8=y
@@ -351,9 +353,11 @@ jobs:
           EOF_FILE
           M="make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
           $M KCONFIG_ALLCONFIG=$PWD/universal.config allnoconfig
+          fail=0
           for o in $(grep -E '=y$' universal.config | cut -d= -f1); do
-            grep -q "^$o=y" out/.config || { echo "MISSING: $o"; exit 1; }
+            grep -q "^$o=y" out/.config || { echo "MISSING: $o"; fail=1; }
           done
+          exit $fail
 
       - name: Build
         run: make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
