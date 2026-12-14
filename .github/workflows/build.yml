@@ -1020,6 +1020,12 @@ jobs:
                   dir = new File(ctx.getCacheDir(), "vm");
                   dir.mkdirs();
                   for (File f : dir.listFiles()) f.delete();
+                  // QEMU'nun VNC sunucusu klavye haritasi dosyasi ister; tus girdisi QMP ile gittigi icin bos olabilir
+                  File keymaps = new File(dir, "keymaps");
+                  keymaps.mkdirs();
+                  FileOutputStream km = new FileOutputStream(new File(keymaps, "en-us"));
+                  km.write("# bos klavye haritasi\n".getBytes("US-ASCII"));
+                  km.close();
                   File qemu = new File(ctx.getApplicationInfo().nativeLibraryDir, "libqemu.so");
                   if (!qemu.exists()) throw new IOException("Pakette QEMU yok (" + qemu + ")");
 
