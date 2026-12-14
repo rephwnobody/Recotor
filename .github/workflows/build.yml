@@ -415,7 +415,9 @@ jobs:
           sudo apt-get update
           apt-get download busybox-static:arm64
           dpkg-deb -x busybox-static_*.deb bb_extract
-          cp bb_extract/bin/busybox initrd/bin/busybox
+          BB_BIN=$(find bb_extract -name busybox -type f | head -n 1)
+          test -n "$BB_BIN"
+          cp "$BB_BIN" initrd/bin/busybox
           chmod +x initrd/bin/busybox
           (cd initrd && find . | cpio -H newc -o --quiet | gzip) > test-initrd.gz
 
