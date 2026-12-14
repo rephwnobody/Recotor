@@ -1,20 +1,24 @@
-# r8q Recovery Emulator - tek dosyalik APK derleme is akisi
+# Recovery Emulator - single-file APK build workflow
 #
-# Kurulum : bu dosyayi deponuzda .github/workflows/build.yml olarak kaydedin.
-# Calistirma: GitHub > Actions > build > Run workflow. APK "Artifacts" bolumunden iner.
-# Baska dosya gerekmez; her sey asagida uretilir veya indirilir.
+# Setup : save this file in your repository as .github/workflows/build.yml
+# Run   : GitHub > Actions > build > Run workflow. The APK appears under "Artifacts".
+# No other file is needed; everything is generated or downloaded below.
 #
-# Ne yapar? Uygulama, sectiginiz recovery.img / TWRP / OrangeFox imajinin KENDI ramdisk'ini
-# (gercek recovery programi ve arayuzu) QEMU sanal makinesinde calistirir. Sanal makine
-# icin ozel bir ARM64 cekirdegi derlenir. Diskler sanaldir: telefona hicbir sey yazilmaz,
-# flash/format/mount gibi islevler bos kalir.
+# What it does: the app runs the recovery image's OWN ramdisk (the real recovery program and
+# UI of a TWRP / OrangeFox / stock recovery image) inside a QEMU virtual machine. A generic ARM64
+# kernel for the VM is built here. All disks are virtual: nothing is written to the phone, and
+# flashing / formatting / mounting do nothing.
 #
-# Sinirlar:
-#  - Imajin kendi r8q cekirdegi calismaz; yerine bu is akisinda derlenen sanal cekirdek kullanilir.
-#    Yani bu, gercek r8q'da acilacagi anlamina GELMEZ.
-#  - Telefonda yazilimsal (TCG) emulasyon kullanilir: acilis dakikalar surebilir, menuler yavas olabilir.
-#  - Gercek TWRP 3.7.1 (R0Xofficial, r8q) imaji ile masaustunde acilip dokunmaya cevap verdigi gorulmustur.
-#    QEMU'nun Android'e paketlenmesi (qemu job) ve APK'nin telefonda calismasi ise henuz denenmemistir.
+# Features:
+#  - Full screen mode (Volume Up leaves it, Volume Down acts as the VM power button there).
+#  - EXPERIMENTAL mode: skips the r8q-only checks, accepts boot header v0-v4 and vendor_boot images.
+#
+# Limits:
+#  - The image's own kernel is never used; the VM runs a generic kernel built in this workflow.
+#    A successful start does NOT mean the image boots on a real device.
+#  - The phone uses software emulation (TCG): boot can take minutes and menus can be slow.
+#  - Verified on a desktop with a real TWRP 3.7.1 r8q image (boots, touch works). Other devices'
+#    recoveries are untested; x86 recoveries cannot run at all.
 name: build
 
 on:
@@ -24,19 +28,19 @@ on:
 
 jobs:
   kernel:
-    # Sanal makine icin ARM64 cekirdegi (Linux 6.6) + TWRP'nin ekran cizimine uyum yamasi
+    # ARM64 kernel (Linux 6.6) for the VM + a patch so TWRP's screen drawing works
     runs-on: ubuntu-latest
     steps:
-      - name: Araclar
+      - name: Tools
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu flex bison bc libssl-dev libelf-dev
 
-      - name: Kaynak
+      - name: Source
         run: git clone --depth 1 --branch v6.6 https://github.com/torvalds/linux src
 
-      - name: Yama (TWRP ekran uyumu)
+      - name: Patch (TWRP screen support)
         run: |
           cat > patch.py <<'EOF_FILE'
-          # TWRP XBGR8888 (RGBX) cizer; virtio-gpu yalnizca XRGB8888 kabul eder.
+          # TWRP draws XBGR8888 (RGBX); virtio-gpu only accepts XRGB8888 by default.
           import pathlib
           def sub(f, old, new):
               p = pathlib.Path(f); s = p.read_text()
@@ -47,7 +51,7 @@ jobs:
           sub(d+'virtgpu_plane.c', '\tdefault:\n\t\t/*', '\tcase DRM_FORMAT_XBGR8888:\n\t\tformat = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM;\n\t\tbreak;\n\tdefault:\n\t\t/*')
           sub(d+'virtgpu_display.c', 'mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888)', 'mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888 &&\n\t    mode_cmd->pixel_format != DRM_FORMAT_XBGR8888)')
           sub(d+'virtgpu_gem.c', 'virtio_gpu_translate_format(DRM_FORMAT_HOST_XRGB8888);', 'virtio_gpu_translate_format(DRM_FORMAT_XBGR8888);')
-          # TWRP, Qualcomm ekranlarinda iki katman kullanir; "tek katman" oldugunu bildir.
+          # TWRP uses two layers on Qualcomm screens; report a single-pipe topology instead.
           sub(d+'virtgpu_display.c', '\tdrm_connector_attach_encoder(connector, encoder);',
               '\t{\n\t\tstatic const char topo[] = "topology=sde_singlepipe\\n";\n'
               '\t\tstruct drm_property *prop = drm_property_create(dev,\n'
@@ -59,7 +63,7 @@ jobs:
           EOF_FILE
           cd src && python3 ../patch.py && git diff --stat
 
-      - name: Yapilandirma
+      - name: Configure
         run: |
           cat > emu.config <<'EOF_FILE'
           CONFIG_SMP=y
@@ -165,10 +169,10 @@ jobs:
           M="make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
           $M KCONFIG_ALLCONFIG=$PWD/emu.config allnoconfig
           for o in $(grep -E '=y$' emu.config | cut -d= -f1); do
-            grep -q "^$o=y" out/.config || { echo "EKSIK: $o"; exit 1; }
+            grep -q "^$o=y" out/.config || { echo "MISSING: $o"; exit 1; }
           done
 
-      - name: Derle
+      - name: Build
         run: make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
 
       - uses: actions/upload-artifact@v7
@@ -178,14 +182,14 @@ jobs:
           if-no-files-found: error
 
   qemu:
-    # Android icin hazir derlenmis QEMU (Termux deposu) ve kutuphaneleri
+    # Prebuilt Android QEMU (Termux repository) and its libraries
     runs-on: ubuntu-latest
     steps:
       - run: sudo apt-get update && sudo apt-get install -y patchelf binutils
-      - name: QEMU paketini topla
+      - name: Collect QEMU package
         run: |
           cat > bundle.py <<'EOF_FILE'
-          # Termux deposundan Android icin derlenmis QEMU'yu ve kutuphanelerini toplar.
+          # Collects the Android build of QEMU and its libraries from the Termux repository.
           import os, re, subprocess, sys, urllib.request, shutil, glob
 
           REPO = "https://packages.termux.dev/apt/termux-main/"
@@ -195,7 +199,7 @@ jobs:
                    "libandroid-shmem", "libc++", "libgmp", "libgnutls", "libnettle", "libslirp", "libpng",
                    "libjpeg-turbo", "libbz2", "libcurl", "libssh", "liblzo", "libusb", "libusbredir",
                    "libspice-server", "libdw", "dtc", "pulseaudio", "alsa-lib", "jack2", "ncurses", "zstd"]
-          # Android'in kendi sagladigi kutuphaneler
+          # Libraries that Android itself provides
           SYSTEM = {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so", "libEGL.so",
                     "libGLESv2.so", "libvulkan.so", "libOpenSLES.so", "libnativewindow.so", "libjnigraphics.so",
                     "libmediandk.so", "libcamera2ndk.so", "libaaudio.so", "libbinder_ndk.so", "libsync.so"}
@@ -206,8 +210,8 @@ jobs:
                       urllib.request.urlretrieve(url, path)
                       return
                   except Exception as e:
-                      print("yeniden deneniyor:", url, e)
-              raise SystemExit("Indirilemedi: " + url)
+                      print("retrying:", url, e)
+              raise SystemExit("Download failed: " + url)
 
           os.makedirs("work", exist_ok=True)
           fetch(REPO + "dists/stable/main/binary-aarch64/Packages", "work/Packages")
@@ -228,14 +232,14 @@ jobs:
 
           todo, seen = [r for r in ROOTS if r in pk], set()
           missing = [r for r in ROOTS if r not in pk]
-          print("Depoda olmayan koklar (onemsiz olabilir):", missing)
+          print("Root packages not in the repository (may be harmless):", missing)
           while todo:
               n = todo.pop()
               if n in seen or n not in pk:
                   continue
               seen.add(n)
               todo += deps(n)
-          print(len(seen), "paket indirilecek")
+          print(len(seen), "packages to download")
 
           root = os.path.abspath("work/root")
           shutil.rmtree(root, ignore_errors=True)
@@ -258,7 +262,7 @@ jobs:
 
           qemu = os.path.join(root, PREFIX, "bin", "qemu-system-aarch64")
           if not os.path.exists(qemu):
-              raise SystemExit("qemu-system-aarch64 pakette yok")
+              raise SystemExit("qemu-system-aarch64 is not in the package")
           need, queue, unresolved = {}, [qemu], set()
           while queue:
               for n in needed(queue.pop()):
@@ -271,9 +275,9 @@ jobs:
                   need[n] = p
                   queue.append(p)
           if unresolved:
-              raise SystemExit("Cozulemeyen kutuphaneler: %s" % sorted(unresolved))
+              raise SystemExit("Unresolved libraries: %s" % sorted(unresolved))
 
-          # APK yalnizca lib*.so adli dosyalari cikarir: baska adlari donustur
+          # Android only extracts files named lib*.so from an APK: rename the others
           rename = {}
           for n in need:
               rename[n] = n if re.fullmatch(r"lib.+\.so", n) else re.sub(r"\.so[.\d]*$", "", n) + "_" + re.sub(r"\W", "_", n) + ".so"
@@ -290,9 +294,9 @@ jobs:
                   orig = [n for n, r in rename.items() if r == os.path.basename(f)][0]
                   if orig != rename[orig]:
                       subprocess.call(["patchelf", "--set-soname", rename[orig], f])
-          print("Paketlenen kutuphane:", len(need))
+          print("Bundled libraries:", len(need))
           tot = sum(os.path.getsize(f) for f in glob.glob(dest + "/*"))
-          print("Toplam boyut: %.1f MB" % (tot / 1e6))
+          print("Total size: %.1f MB" % (tot / 1e6))
           EOF_FILE
           python3 bundle.py "$PWD/native"
       - uses: actions/upload-artifact@v7
@@ -321,15 +325,15 @@ jobs:
           name: qemu
           path: native/lib
 
-      - name: Kaynak - Manifest
+      - name: Source - Manifest
         run: |
           mkdir -p app
           cat > app/AndroidManifest.xml <<'EOF_FILE'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="r8q.test" android:versionCode="2" android:versionName="2.0">
+              package="r8q.test" android:versionCode="3" android:versionName="3.0">
               <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
-              <application android:label="r8q Recovery Emulator" android:largeHeap="true"
+              <application android:label="Recovery Emulator" android:largeHeap="true"
                   android:extractNativeLibs="true"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true"
@@ -343,7 +347,7 @@ jobs:
           </manifest>
           EOF_FILE
 
-      - name: Kaynak - ImageAnalyzer
+      - name: Source - ImageAnalyzer
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/ImageAnalyzer.java <<'EOF_FILE'
@@ -356,38 +360,46 @@ jobs:
           import org.tukaani.xz.XZInputStream;
 
           public class ImageAnalyzer {
-              public static final long PARTITION = 82694144L; // r8q recovery bolumu
+              public static final long PARTITION = 82694144L; // r8q recovery partition
               private static final int MAX_IMAGE = 110 * 1024 * 1024;
               private static final int MAX_RAMDISK = 220 * 1024 * 1024;
 
               public static class Result {
-                  public String type = "Bilinmiyor";
+                  public String type = "Unknown";
                   public String version = "";
                   public final List<String> lines = new ArrayList<String>();
+                  public boolean experimental;
                   public boolean failed = false;
-                  public byte[] ramdisk; // emulatorde calistirilacak kisim
+                  public byte[] ramdisk; // the part that runs in the emulator
                   void ok(String s) { lines.add("[OK]    " + s); }
-                  void warn(String s) { lines.add("[UYARI] " + s); }
-                  void fail(String s) { lines.add("[HATA]  " + s); failed = true; }
-                  void info(String s) { lines.add("[BILGI] " + s); }
+                  void warn(String s) { lines.add("[WARN]  " + s); }
+                  void fail(String s) { lines.add("[FAIL]  " + s); failed = true; }
+                  // Device-specific problem: a warning in experimental mode, otherwise a failure
+                  void problem(String s) { if (experimental) warn(s); else fail(s); }
+                  void info(String s) { lines.add("[INFO]  " + s); }
               }
 
               public static Result analyze(String name, InputStream in) throws IOException {
+                  return analyze(name, in, false);
+              }
+
+              public static Result analyze(String name, InputStream in, boolean experimental) throws IOException {
                   Result r = new Result();
+                  r.experimental = experimental;
                   byte[] img = extract(name.toLowerCase(Locale.US), new BufferedInputStream(in), r);
-                  if (img == null) { r.fail("Dosyada recovery imaji bulunamadi"); return r; }
-                  parse(img, r);
+                  if (img == null) { r.fail("No recovery image found in the file"); return r; }
+                  if (experimental) parseAny(img, r); else parse(img, r);
                   return r;
               }
 
-              // .img, .img.lz4, .zip veya Odin .tar/.tar.md5 icinden imaji cikarir
+              // Extracts the image from .img, .img.lz4, .zip or an Odin .tar/.tar.md5
               private static byte[] extract(String name, InputStream in, Result r) throws IOException {
                   if (name.endsWith(".lz4")) return lz4(readAll(in, MAX_IMAGE), MAX_IMAGE);
                   if (name.endsWith(".zip")) {
                       ZipInputStream z = new ZipInputStream(in);
                       for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                          if (isRecovery(e.getName())) {
-                              r.info("Zip icinden: " + e.getName());
+                          if (isRecovery(e.getName(), r.experimental)) {
+                              r.info("From zip: " + e.getName());
                               return extract(e.getName().toLowerCase(Locale.US), z, r);
                           }
                       }
@@ -402,11 +414,11 @@ jobs:
                           String entry = cstr(h, 0, 100);
                           long size = tarSize(h);
                           long padded = (size + 511) / 512 * 512;
-                          if (isRecovery(entry)) {
-                              if (size > MAX_IMAGE) throw new IOException("Imaj cok buyuk");
+                          if (isRecovery(entry, r.experimental)) {
+                              if (size > MAX_IMAGE) throw new IOException("Image too large");
                               byte[] data = new byte[(int) size];
                               d.readFully(data);
-                              r.info("Tar icinden: " + entry);
+                              r.info("From tar: " + entry);
                               return entry.endsWith(".lz4") ? lz4(data, MAX_IMAGE) : data;
                           }
                           skipFully(d, padded);
@@ -415,8 +427,15 @@ jobs:
                   return readAll(in, MAX_IMAGE);
               }
 
-              private static boolean isRecovery(String n) {
+              private static boolean isRecovery(String n, boolean any) {
                   String b = n.substring(n.lastIndexOf('/') + 1).toLowerCase(Locale.US);
+                  if (any) {
+                      if (!(b.endsWith(".img") || b.endsWith(".img.lz4"))) return false;
+                      for (String k : new String[] {"recovery", "twrp", "orangefox", "ofox", "pbrp", "shrp",
+                              "vendor_boot"})
+                          if (b.contains(k)) return true;
+                      return false;
+                  }
                   return b.startsWith("recovery") && (b.endsWith(".img") || b.endsWith(".img.lz4"));
               }
 
@@ -432,25 +451,25 @@ jobs:
 
               private static void parse(byte[] b, Result r) {
                   if (b.length < 1660 || !"ANDROID!".equals(ascii(b, 0, 8))) {
-                      r.fail("Android boot/recovery imaji degil (ANDROID! imzasi yok)");
+                      r.fail("Not an Android boot/recovery image (no ANDROID! signature)");
                       return;
                   }
-                  r.ok("ANDROID! imzasi");
-                  if (b.length <= PARTITION) r.ok("Boyut " + b.length + " <= " + PARTITION);
-                  else r.fail("Boyut " + b.length + " recovery bolumunden buyuk (" + PARTITION + ")");
+                  r.ok("ANDROID! signature");
+                  if (b.length <= PARTITION) r.ok("Size " + b.length + " <= " + PARTITION);
+                  else r.fail("Size " + b.length + " exceeds the recovery partition (" + PARTITION + ")");
 
                   long ver = u32(b, 40);
                   if (ver != 2) {
-                      r.fail("Boot header v" + ver + " (r8q recovery v2 bekler)");
+                      r.fail("Boot header v" + ver + " (r8q recovery expects v2)");
                       return;
                   }
                   r.ok("Boot header v2");
                   long kSize = u32(b, 8), rdSize = u32(b, 16), second = u32(b, 24);
                   long page = u32(b, 36), dtbo = u32(b, 1632), dtb = u32(b, 1648);
-                  if (page != 4096) { r.fail("Sayfa boyutu " + page + " (4096 olmali)"); return; }
-                  r.ok("Sayfa boyutu 4096");
+                  if (page != 4096) { r.fail("Page size " + page + " (must be 4096)"); return; }
+                  r.ok("Page size 4096");
                   String board = cstr(b, 48, 16);
-                  r.info("Board adi: " + (board.isEmpty() ? "(bos)" : board));
+                  r.info("Board name: " + (board.isEmpty() ? "(empty)" : board));
 
                   long kOff = page;
                   long rdOff = kOff + align(kSize, page);
@@ -458,27 +477,83 @@ jobs:
                   long dtboOff = secOff + align(second, page);
                   long dtbOff = dtboOff + align(dtbo, page);
                   if (kSize == 0 || dtbOff + dtb > b.length) {
-                      r.fail("Bolumler dosyaya sigmiyor: imaj eksik veya bozuk");
+                      r.fail("Sections do not fit in the file: image is truncated or corrupt");
                       return;
                   }
                   checkKernel(Arrays.copyOfRange(b, (int) kOff, (int) (kOff + kSize)), r);
 
-                  if (dtb == 0) r.fail("DTB yok");
+                  if (dtb == 0) r.fail("No DTB");
                   else if (contains(b, (int) dtbOff, (int) (dtbOff + dtb), "qcom,kona"))
-                      r.ok("DTB Snapdragon 865 (kona) icin");
-                  else r.fail("DTB icinde qcom,kona yok (baska islemci; Exynos modelleri desteklenmez)");
+                      r.ok("DTB is for Snapdragon 865 (kona)");
+                  else r.fail("No qcom,kona in DTB (different SoC; Exynos models are not supported)");
 
-                  if (dtbo > 0) r.ok("recovery_dtbo mevcut");
-                  else r.warn("recovery_dtbo yok");
+                  if (dtbo > 0) r.ok("recovery_dtbo present");
+                  else r.warn("no recovery_dtbo");
 
-                  if (rdSize == 0) r.fail("Ramdisk yok");
+                  if (rdSize == 0) r.fail("No ramdisk");
                   else {
                       r.ramdisk = Arrays.copyOfRange(b, (int) rdOff, (int) (rdOff + rdSize));
                       checkRamdisk(r.ramdisk, r);
                   }
 
-                  if ("AVBf".equals(ascii(b, b.length - 64, 4))) r.info("AVB alt bilgisi var");
-                  r.info("Ozel recovery icin bootloader kilidi acik olmali");
+                  if ("AVBf".equals(ascii(b, b.length - 64, 4))) r.info("AVB footer present");
+                  r.info("A custom recovery needs an unlocked bootloader");
+              }
+
+              // Experimental: accepts boot/recovery images of header v0-v4 and vendor_boot v3/v4
+              private static void parseAny(byte[] b, Result r) {
+                  String magic = b.length >= 8 ? ascii(b, 0, 8) : "";
+                  byte[] rd;
+                  if ("VNDRBOOT".equals(magic) && b.length > 2112) {
+                      long ver = u32(b, 8), page = u32(b, 12), size = u32(b, 24);
+                      long off = align(ver >= 4 ? 2128 : 2112, page);
+                      if (ver < 3 || ver > 4 || page < 2048 || page > 65536 || size == 0 || off + size > b.length) {
+                          r.fail("Unsupported or corrupt vendor_boot image");
+                          return;
+                      }
+                      r.ok("vendor_boot header v" + ver + " (the recovery lives in the vendor ramdisk)");
+                      rd = Arrays.copyOfRange(b, (int) off, (int) (off + size));
+                  } else if ("ANDROID!".equals(magic) && b.length > 1024) {
+                      r.ok("ANDROID! signature");
+                      long ver = u32(b, 40);
+                      long kSize = u32(b, 8), rdSize, page;
+                      if (ver >= 3 && ver <= 4) {
+                          rdSize = u32(b, 12);
+                          page = 4096;
+                      } else {
+                          ver = 0 <= ver && ver <= 2 ? ver : 0; // old images keep other data in this field
+                          rdSize = u32(b, 16);
+                          page = u32(b, 36);
+                      }
+                      if (page < 512 || page > 65536 || (page & (page - 1)) != 0) {
+                          r.fail("Unusual page size " + page + ": cannot read this image");
+                          return;
+                      }
+                      r.ok("Boot header v" + ver + ", page size " + page);
+                      if (ver < 3) {
+                          String board = cstr(b, 48, 16);
+                          r.info("Board name: " + (board.isEmpty() ? "(empty)" : board));
+                      }
+                      long off = page + align(kSize, page);
+                      if (kSize == 0 || rdSize == 0 || off + rdSize > b.length) {
+                          r.fail("No ramdisk, or the image is truncated/corrupt");
+                          return;
+                      }
+                      if (b.length > ImageAnalyzer.PARTITION)
+                          r.warn("Size " + b.length + " exceeds the r8q recovery partition; fine for other devices");
+                      rd = Arrays.copyOfRange(b, (int) off, (int) (off + rdSize));
+                  } else {
+                      r.fail("Not an Android boot/recovery/vendor_boot image");
+                      return;
+                  }
+                  if (rd.length > 520 && (rd[0] & 255) == 0x88 && rd[1] == 0x16 && (rd[2] & 255) == 0x88 && rd[3] == 0x58) {
+                      r.info("MediaTek ramdisk header skipped");
+                      rd = Arrays.copyOfRange(rd, 512, rd.length);
+                  }
+                  r.ramdisk = rd;
+                  checkRamdisk(rd, r);
+                  r.warn("Experimental mode: the VM uses its own generic kernel, not the one in this image");
+                  r.info("Graphics and touch only work if the recovery uses DRM and standard input");
               }
 
               private static void checkKernel(byte[] k, Result r) {
@@ -488,16 +563,17 @@ jobs:
                       else if ((k[0] & 255) == 0x1f && (k[1] & 255) == 0x8b)
                           k = head(new GZIPInputStream(new ByteArrayInputStream(k)), 64);
                       else if (isLz4(k)) k = lz4(k, 64);
-                      if (k.length >= 60 && "ARMd".equals(ascii(k, 56, 4))) r.ok("Cekirdek ARM64");
-                      else r.warn("Cekirdek bicimi taninamadi; ARM64 dogrulanamadi");
+                      if (k.length >= 60 && "ARMd".equals(ascii(k, 56, 4))) r.ok("Kernel is ARM64");
+                      else r.warn("Unrecognized kernel format; ARM64 not verified");
                   } catch (Exception e) {
-                      r.warn("Cekirdek acilamadi: " + e.getMessage());
+                      r.warn("Could not unpack kernel: " + e.getMessage());
                   }
               }
 
               private static void checkRamdisk(byte[] rd, Result r) {
                   Map<String, String> props = new HashMap<String, String>();
                   boolean twres = false, fox = false, recovery = false;
+                  String arch = null;
                   try {
                       InputStream in;
                       if ((rd[0] & 255) == 0x1f && (rd[1] & 255) == 0x8b)
@@ -510,7 +586,7 @@ jobs:
                           in = new ByteArrayInputStream(lz4(rd, MAX_RAMDISK));
                       else if (rd.length > 6 && "070701".equals(ascii(rd, 0, 6)))
                           in = new ByteArrayInputStream(rd);
-                      else { r.warn("Ramdisk sikistirmasi desteklenmiyor"); return; }
+                      else { r.warn("Unsupported ramdisk compression"); return; }
 
                       DataInputStream d = new DataInputStream(new BufferedInputStream(in));
                       byte[] h = new byte[110];
@@ -519,7 +595,7 @@ jobs:
                       while (true) {
                           int first = d.read();
                           if (first < 0) break;
-                          if (first == 0) continue; // birlestirilmis arsivler arasi dolgu
+                          if (first == 0) continue; // padding between concatenated archives
                           h[0] = (byte) first;
                           d.readFully(h, 1, 109);
                           if (!"070701".equals(ascii(h, 0, 6))) break;
@@ -548,24 +624,39 @@ jobs:
                                   if (eq > 0 && !line.startsWith("#"))
                                       props.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
                               }
+                          } else if (size >= 20 && (name.equals("init") || low.endsWith("bin/recovery")
+                                  || low.endsWith("bin/init"))) {
+                              byte[] head = new byte[20];
+                              d.readFully(head);
+                              if (head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' && arch == null) {
+                                  int m = (head[18] & 255) | (head[19] & 255) << 8;
+                                  arch = m == 183 ? "ARM64" : m == 40 ? "ARM 32-bit" : m == 62 ? "x86-64"
+                                          : m == 3 ? "x86" : "machine " + m;
+                              }
+                              skipFully(d, size - 20);
                           } else {
                               skipFully(d, size);
                           }
                           skipFully(d, pad(size));
                           if (!"TRAILER!!!".equals(name)) files++;
                       }
-                      if (files == 0) { r.warn("Ramdisk icinde dosya okunamadi"); return; }
-                      r.ok("Ramdisk acildi (" + files + " dosya)");
+                      if (files == 0) { r.warn("No files could be read from the ramdisk"); return; }
+                      r.ok("Ramdisk unpacked (" + files + " files)");
                   } catch (Exception e) {
-                      r.warn("Ramdisk tam okunamadi: " + e.getMessage());
+                      r.warn("Ramdisk not fully readable: " + e.getMessage());
                   }
 
                   if (fox) r.type = "OrangeFox";
                   else if (twres) r.type = "TWRP";
                   else if (recovery) r.type = "Stock Recovery";
-                  r.info("Recovery turu (tahmin): " + r.type);
+                  r.info("Recovery type (guess): " + r.type);
+                  if (arch != null) {
+                      r.info("Recovery programs are built for: " + arch);
+                      if (arch.startsWith("x86")) r.fail("x86 recoveries cannot run in this ARM virtual machine");
+                      else if (arch.equals("ARM 32-bit")) r.info("32-bit ARM userspace runs through the kernel's compat mode");
+                  }
                   String v = props.get("ro.twrp.version");
-                  if (v != null) { r.version = v; r.info("Surum: " + v); }
+                  if (v != null) { r.version = v; r.info("Version: " + v); }
 
                   String devices = "";
                   for (String key : new String[] {"ro.product.device", "ro.product.vendor.device",
@@ -573,9 +664,9 @@ jobs:
                       if (props.containsKey(key)) devices += props.get(key) + " ";
                   }
                   devices = devices.trim();
-                  if (devices.isEmpty()) r.warn("Ramdisk cihaz kodu belirtmiyor");
-                  else if (devices.toLowerCase(Locale.US).contains("r8q")) r.ok("Cihaz kodu r8q");
-                  else r.fail("Imaj baska cihaz icin: " + devices);
+                  if (devices.isEmpty()) r.warn("Ramdisk does not state a device code");
+                  else if (devices.toLowerCase(Locale.US).contains("r8q")) r.ok("Device code r8q");
+                  else r.problem("Image is for another device: " + devices);
               }
 
               private static boolean isLz4(byte[] b) {
@@ -584,9 +675,9 @@ jobs:
                   return m == 0x184C2102L || m == 0x184D2204L;
               }
 
-              // LZ4 legacy ve frame bicimleri; limit dolunca durur
+              // LZ4 legacy and frame formats; stops at the limit
               static byte[] lz4(byte[] s, int limit) throws IOException {
-                  if (!isLz4(s)) throw new IOException("LZ4 imzasi yok");
+                  if (!isLz4(s)) throw new IOException("Not LZ4 data");
                   Out o = new Out(limit);
                   int p = 4;
                   if (u32(s, 0) == 0x184C2102L) {
@@ -606,7 +697,7 @@ jobs:
                           p += 4;
                           int n = (int) (raw & 0x7fffffffL);
                           if (n == 0) break;
-                          if (n > s.length - p) throw new IOException("LZ4 blogu eksik");
+                          if (n > s.length - p) throw new IOException("LZ4 block is truncated");
                           if ((raw & 0x80000000L) != 0) {
                               for (int i = 0; i < n && !o.full(); i++) o.put(s[p + i]);
                           } else block(s, p, n, o);
@@ -630,7 +721,7 @@ jobs:
                       int match = token & 15;
                       if (match == 15) { int x; do { x = s[p++] & 255; match += x; } while (x == 255); }
                       match += 4;
-                      if (off == 0 || off > o.size) throw new IOException("Bozuk LZ4 verisi");
+                      if (off == 0 || off > o.size) throw new IOException("Corrupt LZ4 data");
                       for (int i = 0; i < match && !o.full(); i++) o.put(o.data[o.size - off]);
                   }
               }
@@ -652,7 +743,7 @@ jobs:
                   ByteArrayOutputStream o = new ByteArrayOutputStream();
                   byte[] buf = new byte[65536];
                   for (int n; (n = in.read(buf)) > 0; ) {
-                      if (o.size() + n > max) throw new IOException("Dosya cok buyuk");
+                      if (o.size() + n > max) throw new IOException("File too large");
                       o.write(buf, 0, n);
                   }
                   return o.toByteArray();
@@ -668,7 +759,7 @@ jobs:
                   byte[] buf = new byte[65536];
                   while (n > 0) {
                       int c = d.read(buf, 0, (int) Math.min(n, buf.length));
-                      if (c < 0) throw new EOFException("Dosya erken bitti");
+                      if (c < 0) throw new EOFException("File ended early");
                       n -= c;
                   }
               }
@@ -701,7 +792,7 @@ jobs:
           }
           EOF_FILE
 
-      - name: Kaynak - Initrd
+      - name: Source - Initrd
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/Initrd.java <<'EOF_FILE'
@@ -709,7 +800,7 @@ jobs:
 
           import java.io.*;
 
-          // Imajin ramdisk'ine dokunmadan, onune emulatore ozel tek bir init betigi ekler.
+          // Prepends one emulator-specific init script without touching the image's own ramdisk.
           public class Initrd {
               static final String RC =
                       "on early-init\n"
@@ -752,7 +843,7 @@ jobs:
           }
           EOF_FILE
 
-      - name: Kaynak - Machine
+      - name: Source - Machine
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/Machine.java <<'EOF_FILE'
@@ -760,7 +851,7 @@ jobs:
 
           import java.util.*;
 
-          // Sanal makinenin QEMU komut satiri (masaustunde ayni ayarlarla gercek TWRP ile denendi)
+          // QEMU command line of the virtual machine (tried on a desktop with a real TWRP image)
           public class Machine {
               public static final int WIDTH = 720, HEIGHT = 1600;
 
@@ -784,7 +875,7 @@ jobs:
           }
           EOF_FILE
 
-      - name: Kaynak - Vnc
+      - name: Source - Vnc
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/Vnc.java <<'EOF_FILE'
@@ -792,10 +883,10 @@ jobs:
 
           import java.io.*;
 
-          // Kucuk RFB (VNC) istemcisi: yalnizca Raw ve ekran boyutu degisimi
+          // Tiny RFB (VNC) client: Raw encoding and screen resizing only
           public class Vnc {
               public interface Screen {
-                  // pixels: ARGB, width*height; her guncellemeden sonra cagrilir
+                  // pixels: ARGB, width*height; called after every update
                   void frame(int[] pixels, int width, int height);
               }
 
@@ -812,11 +903,11 @@ jobs:
                   out.writeBytes("RFB 003.008\n");
                   out.flush();
                   int types = in.readUnsignedByte();
-                  if (types == 0) throw new IOException("VNC baglantisi reddedildi");
+                  if (types == 0) throw new IOException("VNC connection refused");
                   in.readFully(new byte[types]);
-                  out.writeByte(1); // parolasiz (yalnizca uygulamaya ozel unix soketi)
+                  out.writeByte(1); // no password (unix socket private to the app)
                   out.flush();
-                  if (in.readInt() != 0) throw new IOException("VNC dogrulamasi basarisiz");
+                  if (in.readInt() != 0) throw new IOException("VNC authentication failed");
                   out.writeByte(1);
                   out.flush();
                   resize(in.readUnsignedShort(), in.readUnsignedShort());
@@ -854,13 +945,13 @@ jobs:
                   byte[] row = new byte[0];
                   while (true) {
                       int type = in.readUnsignedByte();
-                      if (type == 2) continue; // zil
-                      if (type == 3) { // pano metni
+                      if (type == 2) continue; // bell
+                      if (type == 3) { // clipboard text
                           in.readFully(new byte[3]);
                           in.readFully(new byte[in.readInt()]);
                           continue;
                       }
-                      if (type != 0) throw new IOException("Bilinmeyen VNC mesaji " + type);
+                      if (type != 0) throw new IOException("Unknown VNC message " + type);
                       in.readUnsignedByte();
                       int count = in.readUnsignedShort();
                       boolean resized = false;
@@ -874,7 +965,7 @@ jobs:
                               continue;
                           }
                           if (encoding != 0 || x + w > width || y + h > height)
-                              throw new IOException("Desteklenmeyen VNC verisi");
+                              throw new IOException("Unsupported VNC data");
                           if (row.length < w * 4) row = new byte[w * 4];
                           for (int j = 0; j < h; j++) {
                               in.readFully(row, 0, w * 4);
@@ -892,7 +983,7 @@ jobs:
           }
           EOF_FILE
 
-      - name: Kaynak - Qmp
+      - name: Source - Qmp
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/Qmp.java <<'EOF_FILE'
@@ -900,7 +991,7 @@ jobs:
 
           import java.io.*;
 
-          // Dokunuslari QEMU'nun coklu dokunmatik aygitina iletir
+          // Sends touch and key events to QEMU's virtual multitouch screen and keyboard
           public class Qmp {
               private final BufferedReader in;
               private final Writer out;
@@ -908,7 +999,7 @@ jobs:
               public Qmp(InputStream i, OutputStream o) throws IOException {
                   in = new BufferedReader(new InputStreamReader(i, "UTF-8"));
                   out = new OutputStreamWriter(o, "UTF-8");
-                  in.readLine(); // karsilama
+                  in.readLine(); // greeting
                   send("{\"execute\":\"qmp_capabilities\"}");
               }
 
@@ -919,7 +1010,7 @@ jobs:
                       if (line.startsWith("{\"return\"")) return;
                       if (line.startsWith("{\"error\"")) throw new IOException(line);
                   }
-                  throw new EOFException("QEMU kapandi");
+                  throw new EOFException("QEMU exited");
               }
 
               private static String mtt(String type, int slot, int id, String axis, int value) {
@@ -941,7 +1032,7 @@ jobs:
                   return mtt("data", slot, id, "x", px) + "," + mtt("data", slot, id, "y", py);
               }
 
-              // x ve y: ekranin 0..1 arasi konumu
+              // x and y: position on the screen, 0..1
               public void down(int slot, int id, float x, float y) throws IOException {
                   events(mtt("begin", slot, id, "x", 0) + "," + position(slot, id, x, y) + "," + button(true));
               }
@@ -950,12 +1041,12 @@ jobs:
                   events(mtt("update", slot, id, "x", 0) + "," + position(slot, id, x, y));
               }
 
-              // Parmak kalkarken tracking-id -1 olmali, yoksa cekirdek birakmayi gormez
+              // The tracking id must be -1 on release, otherwise the kernel never sees the lift
               public void up(int slot, boolean last) throws IOException {
                   events(mtt("end", slot, -1, "x", 0) + (last ? "," + button(false) : ""));
               }
 
-              // Fiziksel tus: "power", "volumeup", "volumedown" gibi QEMU tus adlari
+              // Hardware key by QEMU key name: "power", "volumeup", "volumedown"
               public void key(String qcode) throws IOException {
                   String k = "{\"type\":\"key\",\"data\":{\"down\":%b,\"key\":{\"type\":\"qcode\",\"data\":\"" + qcode + "\"}}}";
                   events(String.format(k, true));
@@ -965,7 +1056,7 @@ jobs:
           }
           EOF_FILE
 
-      - name: Kaynak - Vm
+      - name: Source - Vm
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/Vm.java <<'EOF_FILE'
@@ -978,7 +1069,7 @@ jobs:
           import java.util.*;
           import java.util.concurrent.*;
 
-          // QEMU'yu uygulamanin kendi surecinde calistirir; ekran VNC, dokunma QMP uzerinden gider.
+          // Runs QEMU as a child process of the app; the screen comes over VNC, touch goes over QMP.
           public class Vm {
               public interface Listener {
                   void onFrame(int[] pixels, int width, int height);
@@ -1010,7 +1101,7 @@ jobs:
                           try {
                               boot(ramdisk);
                           } catch (Throwable e) {
-                              if (!stopped) listener.onStatus("Baslatilamadi: " + e + log());
+                              if (!stopped) listener.onStatus("Failed to start: " + e + log());
                           }
                       }
                   }.start();
@@ -1020,16 +1111,16 @@ jobs:
                   dir = new File(ctx.getCacheDir(), "vm");
                   dir.mkdirs();
                   for (File f : dir.listFiles()) f.delete();
-                  // QEMU'nun VNC sunucusu klavye haritasi dosyasi ister; tus girdisi QMP ile gittigi icin bos olabilir
+                  // QEMU's VNC server insists on a keymap file; key input goes over QMP, so it can be empty
                   File keymaps = new File(dir, "keymaps");
                   keymaps.mkdirs();
                   FileOutputStream km = new FileOutputStream(new File(keymaps, "en-us"));
-                  km.write("# bos klavye haritasi\n".getBytes("US-ASCII"));
+                  km.write("# empty keymap\n".getBytes("US-ASCII"));
                   km.close();
                   File qemu = new File(ctx.getApplicationInfo().nativeLibraryDir, "libqemu.so");
-                  if (!qemu.exists()) throw new IOException("Pakette QEMU yok (" + qemu + ")");
+                  if (!qemu.exists()) throw new IOException("QEMU is missing from the package (" + qemu + ")");
 
-                  listener.onStatus("Dosyalar hazirlaniyor...");
+                  listener.onStatus("Preparing files...");
                   File kernel = new File(dir, "Image");
                   InputStream in = ctx.getAssets().open("Image");
                   OutputStream out = new FileOutputStream(kernel);
@@ -1046,14 +1137,14 @@ jobs:
                   pb.environment().put("LD_LIBRARY_PATH", ctx.getApplicationInfo().nativeLibraryDir);
                   pb.redirectErrorStream(true);
                   pb.redirectOutput(new File(dir, "serial.log"));
-                  listener.onStatus("Sanal makine aciliyor (birkac dakika surebilir)...");
+                  listener.onStatus("Starting the virtual machine (this can take a few minutes)...");
                   proc = pb.start();
 
                   vncSocket = connect("v.sock");
                   qmpSocket = connect("q.sock");
                   qmp = new Qmp(qmpSocket.getInputStream(), qmpSocket.getOutputStream());
                   Vnc vnc = new Vnc(vncSocket.getInputStream(), vncSocket.getOutputStream());
-                  listener.onStatus("Ekran bekleniyor...");
+                  listener.onStatus("Waiting for the display...");
                   vnc.run(new Vnc.Screen() {
                       public void frame(int[] pixels, int w, int h) {
                           listener.onFrame(pixels, w, h);
@@ -1064,11 +1155,11 @@ jobs:
               private LocalSocket connect(String name) throws Exception {
                   File f = new File(dir, name);
                   for (int i = 0; i < 300; i++) {
-                      if (stopped) throw new IOException("durduruldu");
+                      if (stopped) throw new IOException("stopped");
                       try {
                           proc.exitValue();
-                          throw new IOException("QEMU kapandi");
-                      } catch (IllegalThreadStateException running) { /* calisiyor */ }
+                          throw new IOException("QEMU exited");
+                      } catch (IllegalThreadStateException running) { /* still running */ }
                       if (f.exists()) {
                           LocalSocket s = new LocalSocket();
                           try {
@@ -1078,7 +1169,7 @@ jobs:
                       }
                       Thread.sleep(100);
                   }
-                  throw new IOException("QEMU soketi acilmadi");
+                  throw new IOException("QEMU socket did not appear");
               }
 
               private String log() {
@@ -1096,7 +1187,7 @@ jobs:
                   }
               }
 
-              // ---- girdi: tek kanalli bir is parcacigi, QMP sirayla konusur ----
+              // ---- input: a single worker thread, so QMP is spoken to in order ----
 
               private void run(final IOTask t) {
                   if (stopped) return;
@@ -1160,7 +1251,7 @@ jobs:
           }
           EOF_FILE
 
-      - name: Kaynak - VmView
+      - name: Source - VmView
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/VmView.java <<'EOF_FILE'
@@ -1171,7 +1262,7 @@ jobs:
           import android.view.MotionEvent;
           import android.view.View;
 
-          // Sanal makinenin ekranini cizer ve dokunuslari sanal dokunmatige aktarir
+          // Draws the virtual machine screen and forwards touches to the virtual touchscreen
           public class VmView extends View {
               private Bitmap bitmap;
               private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -1237,7 +1328,7 @@ jobs:
           }
           EOF_FILE
 
-      - name: Kaynak - MainActivity
+      - name: Source - MainActivity
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/MainActivity.java <<'EOF_FILE'
@@ -1259,10 +1350,14 @@ jobs:
           public class MainActivity extends Activity {
               private TextView report, status;
               private Button pick, start;
+              private CheckBox experimental;
+              private LinearLayout bar;
               private View home;
               private ImageAnalyzer.Result result;
+              private Uri lastUri;
               private Vm vm;
               private VmView screen;
+              private boolean fullscreen;
 
               @Override protected void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -1270,18 +1365,28 @@ jobs:
                   box.setOrientation(LinearLayout.VERTICAL);
                   box.setPadding(40, 80, 40, 40);
                   pick = new Button(this);
-                  pick.setText("Recovery imaji sec (img / zip / tar)");
+                  pick.setText("Select recovery image (img / zip / tar)");
+                  experimental = new CheckBox(this);
+                  experimental.setText("EXPERIMENTAL: try recoveries from any device");
+                  TextView note = new TextView(this);
+                  note.setTextSize(12);
+                  note.setText("Skips the r8q-only checks and also reads vendor_boot images and older or newer "
+                          + "boot header versions. The VM always uses its own generic kernel, never the one in the "
+                          + "image, so a successful start says nothing about the real device. Graphics and touch "
+                          + "only work with recoveries that use DRM graphics and standard input.");
                   start = new Button(this);
-                  start.setText("Sanal makinede ac");
+                  start.setText("Start in virtual machine");
                   start.setEnabled(false);
                   report = new TextView(this);
                   report.setTypeface(Typeface.MONOSPACE);
                   report.setTextSize(13);
-                  report.setText("r8q recovery imajini secin.\n\nImajin kendi ramdisk'i QEMU sanal makinesinde calisir; "
-                          + "diskler sanaldir, telefonunuza hicbir sey yazilmaz.");
+                  report.setText("Select an r8q recovery image.\n\nThe image's own ramdisk runs in a QEMU virtual "
+                          + "machine. All disks are virtual, so nothing is ever written to your phone.");
                   ScrollView scroll = new ScrollView(this);
                   scroll.addView(report);
                   box.addView(pick);
+                  box.addView(experimental);
+                  box.addView(note);
                   box.addView(start);
                   box.addView(scroll);
                   home = box;
@@ -1293,6 +1398,11 @@ jobs:
                           i.addCategory(Intent.CATEGORY_OPENABLE);
                           i.setType("*/*");
                           startActivityForResult(i, 1);
+                      }
+                  });
+                  experimental.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                      public void onCheckedChanged(CompoundButton b, boolean checked) {
+                          if (lastUri != null) analyze(lastUri);
                       }
                   });
                   start.setOnClickListener(new View.OnClickListener() {
@@ -1310,12 +1420,18 @@ jobs:
                   status.setTextSize(12);
                   status.setTypeface(Typeface.MONOSPACE);
                   status.setPadding(20, 10, 20, 10);
-                  LinearLayout bar = new LinearLayout(this);
-                  bar.addView(button("Guc", "power"), new LinearLayout.LayoutParams(0, -2, 1));
-                  bar.addView(button("Ses +", "volumeup"), new LinearLayout.LayoutParams(0, -2, 1));
-                  bar.addView(button("Ses -", "volumedown"), new LinearLayout.LayoutParams(0, -2, 1));
+                  bar = new LinearLayout(this);
+                  bar.addView(button("Power", "power"), new LinearLayout.LayoutParams(0, -2, 1));
+                  bar.addView(button("Vol +", "volumeup"), new LinearLayout.LayoutParams(0, -2, 1));
+                  bar.addView(button("Vol -", "volumedown"), new LinearLayout.LayoutParams(0, -2, 1));
+                  Button full = new Button(this);
+                  full.setText("Full");
+                  full.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) { setFullscreen(true); }
+                  });
+                  bar.addView(full, new LinearLayout.LayoutParams(0, -2, 1));
                   Button stop = new Button(this);
-                  stop.setText("Durdur");
+                  stop.setText("Stop");
                   stop.setOnClickListener(new View.OnClickListener() {
                       public void onClick(View v) { close(); }
                   });
@@ -1330,12 +1446,16 @@ jobs:
                       public void onFrame(int[] pixels, int w, int h) {
                           screen.setFrame(pixels, w, h);
                           runOnUiThread(new Runnable() {
-                              public void run() { status.setText(""); }
+                              public void run() { if (status != null) status.setText(""); }
                           });
                       }
                       public void onStatus(final String text) {
                           runOnUiThread(new Runnable() {
-                              public void run() { if (status != null) status.setText(text); }
+                              public void run() {
+                                  if (status == null) return;
+                                  status.setText(text);
+                                  if (text.startsWith("Failed")) setFullscreen(false); // errors must be readable
+                              }
                           });
                       }
                   });
@@ -1352,10 +1472,41 @@ jobs:
                   return b;
               }
 
+              // Full screen: system bars, status line and buttons are hidden. Volume Up leaves it.
+              private void setFullscreen(boolean on) {
+                  if (vm == null || fullscreen == on) return;
+                  fullscreen = on;
+                  bar.setVisibility(on ? View.GONE : View.VISIBLE);
+                  status.setVisibility(on ? View.GONE : View.VISIBLE);
+                  WindowManager.LayoutParams lp = getWindow().getAttributes();
+                  try { // draw under the camera cutout (API 28+); ignored on older versions
+                      WindowManager.LayoutParams.class.getField("layoutInDisplayCutoutMode").setInt(lp, on ? 1 : 0);
+                  } catch (Exception ignored) { }
+                  getWindow().setAttributes(lp);
+                  applySystemUi();
+                  if (on) Toast.makeText(this, "Full screen: Volume Up exits, Volume Down = VM power button",
+                          Toast.LENGTH_LONG).show();
+              }
+
+              private void applySystemUi() {
+                  getWindow().getDecorView().setSystemUiVisibility(!fullscreen ? View.SYSTEM_UI_FLAG_VISIBLE
+                          : View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              }
+
+              @Override public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus && fullscreen) applySystemUi();
+              }
+
               private void close() {
+                  setFullscreen(false);
                   if (vm != null) vm.stop();
                   vm = null;
                   screen = null;
+                  status = null;
+                  bar = null;
                   getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   setContentView(home);
               }
@@ -1367,30 +1518,38 @@ jobs:
 
               @Override protected void onActivityResult(int code, int res, Intent data) {
                   if (code != 1 || res != RESULT_OK || data == null) return;
-                  final Uri uri = data.getData();
+                  lastUri = data.getData();
+                  analyze(lastUri);
+              }
+
+              private void analyze(final Uri uri) {
+                  final boolean exp = experimental.isChecked();
                   pick.setEnabled(false);
                   start.setEnabled(false);
-                  report.setText("Inceleniyor...");
+                  report.setText("Inspecting...");
                   new Thread() {
                       public void run() {
                           ImageAnalyzer.Result r;
                           String text;
                           try (InputStream in = getContentResolver().openInputStream(uri)) {
                               String name = name(uri);
-                              r = ImageAnalyzer.analyze(name, in);
-                              StringBuilder s = new StringBuilder(name + "\n\n");
+                              r = ImageAnalyzer.analyze(name, in, exp);
+                              StringBuilder s = new StringBuilder(name + (exp ? "  [experimental mode]" : "") + "\n\n");
                               for (String line : r.lines) s.append(line).append('\n');
-                              s.append(r.failed ? "\nSONUC: Uyumsuz - sanal makinede acilmaz."
-                                      : "\nSONUC: Temel denetimler gecti.\nBu, gercek r8q'da acilacagini garanti ETMEZ.");
+                              if (r.failed) s.append("\nRESULT: Not usable - it will not start.");
+                              else if (exp) s.append("\nRESULT: The image was unpacked. Whether it boots in the VM is not "
+                                      + "guaranteed, and it says nothing about the real device.");
+                              else s.append("\nRESULT: Basic checks passed.\nThis does NOT guarantee it will boot on a real r8q.");
                               text = s.toString();
                           } catch (Exception | OutOfMemoryError e) {
                               r = null;
-                              text = "Okunamadi: " + e.getMessage();
+                              text = "Could not read the file: " + e.getMessage();
                           }
                           final ImageAnalyzer.Result done = r;
                           final String out = text;
                           runOnUiThread(new Runnable() {
                               public void run() {
+                                  if (uri != lastUri) return;
                                   result = done;
                                   report.setText(out);
                                   pick.setEnabled(true);
@@ -1410,18 +1569,33 @@ jobs:
               }
 
               @Override public boolean onKeyDown(int key, KeyEvent e) {
-                  if (vm != null && key == KeyEvent.KEYCODE_VOLUME_UP) { vm.key("volumeup"); return true; }
-                  if (vm != null && key == KeyEvent.KEYCODE_VOLUME_DOWN) { vm.key("volumedown"); return true; }
+                  if (vm != null && (key == KeyEvent.KEYCODE_VOLUME_UP || key == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+                      if (e.getRepeatCount() == 0) {
+                          if (key == KeyEvent.KEYCODE_VOLUME_UP) {
+                              if (fullscreen) setFullscreen(false); else vm.key("volumeup");
+                          } else {
+                              vm.key(fullscreen ? "power" : "volumedown");
+                          }
+                      }
+                      return true;
+                  }
                   return super.onKeyDown(key, e);
               }
 
+              @Override public boolean onKeyUp(int key, KeyEvent e) {
+                  if (vm != null && (key == KeyEvent.KEYCODE_VOLUME_UP || key == KeyEvent.KEYCODE_VOLUME_DOWN)) return true;
+                  return super.onKeyUp(key, e);
+              }
+
               @Override public void onBackPressed() {
-                  if (vm != null) close(); else super.onBackPressed();
+                  if (fullscreen) setFullscreen(false);
+                  else if (vm != null) close();
+                  else super.onBackPressed();
               }
           }
           EOF_FILE
 
-      - name: APK derle ve imzala
+      - name: Build and sign the APK
         run: |
           set -euo pipefail
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
@@ -1435,16 +1609,16 @@ jobs:
           (cd build/dex && zip -q ../unsigned.apk classes*.dex)
           (cd native && zip -q -r ../build/unsigned.apk lib)
           "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
-          # Her derlemede yeni test anahtari: guncellemeden once eski uygulamayi kaldirin
+          # A new test key is made on every build: uninstall the old app before updating
           keytool -genkeypair -keystore build/debug.jks -storepass android -keypass android \
             -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug"
           "$BT/apksigner" sign --ks build/debug.jks --ks-pass pass:android --key-pass pass:android \
-            --out out/r8q-recovery-emulator.apk build/aligned.apk
-          "$BT/apksigner" verify out/r8q-recovery-emulator.apk
+            --out out/recovery-emulator.apk build/aligned.apk
+          "$BT/apksigner" verify out/recovery-emulator.apk
           ls -l out
 
       - uses: actions/upload-artifact@v7
         with:
-          name: r8q-recovery-emulator
-          path: out/r8q-recovery-emulator.apk
+          name: recovery-emulator
+          path: out/recovery-emulator.apk
           if-no-files-found: error
