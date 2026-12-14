@@ -419,6 +419,7 @@ jobs:
           test -n "$BB_BIN"
           cp "$BB_BIN" initrd/bin/busybox
           chmod +x initrd/bin/busybox
+          ln -s busybox initrd/bin/sh
           (cd initrd && find . | cpio -H newc -o --quiet | gzip) > test-initrd.gz
 
           echo "=== Testing Image-r8q ==="
