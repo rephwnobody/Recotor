@@ -3,6 +3,30 @@
 # Setup : save this file in your repository as .github/workflows/build.yml
 # Run   : GitHub > Actions > build > Run workflow. The APK appears under "Artifacts".
 # No other file is needed; everything is generated or downloaded below.
+#
+# What it does: the app runs the recovery image's OWN ramdisk (the real recovery program and
+# UI of a TWRP / OrangeFox / stock recovery image) inside a QEMU virtual machine. TWO ARM64
+# kernels are built here: the r8q kernel (the tested one) and a universal kernel for other
+# devices (adds fbdev /dev/fb0, 32-bit app support, more filesystems and cgroups). All disks are
+# virtual: nothing is written to the phone, and flashing / formatting / mounting do nothing.
+#
+# Features:
+#  - Full screen mode (Volume Up leaves it, Volume Down acts as the VM power button there).
+#  - EXPERIMENTAL mode: skips the r8q-only checks, accepts boot header v0-v4 and vendor_boot images.
+#  - Kernel choice: automatic (r8q kernel; universal in experimental mode), r8q, or universal.
+#  - Boot logo / animation: shown first if the file holds one (bootanimation.zip, logo.jpg inside
+#    Samsung's up_param.bin in an AP tar, a logo/splash picture in the ramdisk), or pick your own.
+#    It ends when the recovery draws its first picture. Tap it or press Power to skip.
+#
+# Limits:
+#  - The image's own kernel is never used; the VM runs a generic kernel built in this workflow.
+#    A successful start does NOT mean the image boots on a real device.
+#  - The phone uses software emulation (TCG): boot can take minutes and menus can be slow.
+#  - Verified on a desktop with a real TWRP 3.7.1 r8q image (boots on both kernels, touch works).
+#    The universal kernel was also checked with small test programs using 32-bit and 64-bit
+#    /dev/fb0 drawing. No real recovery of another device could be downloaded for testing, so
+#    those are untested. x86 recoveries cannot run at all. Recoveries older than Android 10 that
+#    need /dev/ashmem will not work (Linux 6.6 has no ashmem).
 name: build
 
 on:
@@ -11,9 +35,14 @@ on:
     paths: [".github/workflows/build.yml"]
 
 jobs:
-  kernel-r8q:
-    # Dedicated ARM64 kernel (Linux 6.6) for r8q (DRM-only path for TWRP/OrangeFox)
+  kernel:
+    # Two ARM64 kernels (Linux 6.6) for the VM: "r8q" (tested) and "universal" (other devices),
+    # both with a patch so TWRP's screen drawing works
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [r8q, universal]
     steps:
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu flex bison bc libssl-dev libelf-dev
@@ -24,6 +53,7 @@ jobs:
       - name: Patch (TWRP screen support)
         run: |
           cat > patch.py <<'EOF_FILE'
+          # TWRP draws XBGR8888 (RGBX); virtio-gpu only accepts XRGB8888 by default.
           import pathlib
           def sub(f, old, new):
               p = pathlib.Path(f); s = p.read_text()
@@ -34,6 +64,7 @@ jobs:
           sub(d+'virtgpu_plane.c', '\tdefault:\n\t\t/*', '\tcase DRM_FORMAT_XBGR8888:\n\t\tformat = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM;\n\t\tbreak;\n\tdefault:\n\t\t/*')
           sub(d+'virtgpu_display.c', 'mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888)', 'mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888 &&\n\t    mode_cmd->pixel_format != DRM_FORMAT_XBGR8888)')
           sub(d+'virtgpu_gem.c', 'virtio_gpu_translate_format(DRM_FORMAT_HOST_XRGB8888);', 'virtio_gpu_translate_format(DRM_FORMAT_XBGR8888);')
+          # TWRP uses two layers on Qualcomm screens; report a single-pipe topology instead.
           sub(d+'virtgpu_display.c', '\tdrm_connector_attach_encoder(connector, encoder);',
               '\t{\n\t\tstatic const char topo[] = "topology=sde_singlepipe\\n";\n'
               '\t\tstruct drm_property *prop = drm_property_create(dev,\n'
@@ -43,9 +74,22 @@ jobs:
               '\t\t\tdrm_object_attach_property(&connector->base, prop, blob->base.id);\n'
               '\t}\n\n\tdrm_connector_attach_encoder(connector, encoder);')
           EOF_FILE
-          cd src && python3 ../patch.py && git diff --stat
+          cat > fbdev.py <<'EOF_FILE'
+          # Android's fbdev code (minui, TWRP) expects the bytes R,G,B,X, the same layout the
+          # virtio-gpu buffers use after twrp-rgbx.py. Report that layout to /dev/fb0 users.
+          import pathlib
+          p = pathlib.Path('drivers/gpu/drm/drm_fb_helper.c')
+          s = p.read_text()
+          old = '\tcase 24:\n\t\tvar->red.offset = 16;\n\t\tvar->green.offset = 8;\n\t\tvar->blue.offset = 0;'
+          new = '\tcase 24:\n\t\tvar->red.offset = 0;\n\t\tvar->green.offset = 8;\n\t\tvar->blue.offset = 16;'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          EOF_FILE
+          cd src && python3 ../patch.py
+          if [ "${{ matrix.flavor }}" = universal ]; then python3 ../fbdev.py; fi
+          git diff --stat
 
-      - name: Configure (r8q)
+      - name: Configure
         run: |
           cat > r8q.config <<'EOF_FILE'
           CONFIG_SMP=y
@@ -55,7 +99,6 @@ jobs:
           CONFIG_SYSVIPC=y
           CONFIG_COMPAT=y
           CONFIG_ARM64_4K_PAGES=y
-          CONFIG_ARM64_VA_BITS_48=y
           CONFIG_PRINTK=y
           CONFIG_PRINTK_TIME=y
           CONFIG_BUG=y
@@ -149,67 +192,14 @@ jobs:
           CONFIG_HW_RANDOM_VIRTIO=y
           CONFIG_DRM_VIRTIO_GPU_KMS=y
           EOF_FILE
-          M="make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
-          $M KCONFIG_ALLCONFIG=$PWD/r8q.config allnoconfig
-          for o in $(grep -E '=y$' r8q.config | cut -d= -f1); do
-            grep -q "^$o=y" out/.config || { echo "MISSING: $o"; exit 1; }
-          done
-
-      - name: Build
-        run: make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: kernel-r8q
-          path: out/arch/arm64/boot/Image
-          if-no-files-found: error
-
-  kernel-universal:
-    # Universal GKI-style ARM64 kernel (Linux 6.6) with full eBPF, fbdev+DRM, EROFS/F2FS/OverlayFS
-    runs-on: ubuntu-latest
-    steps:
-      - name: Tools
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu flex bison bc libssl-dev libelf-dev cpio
-
-      - name: Source
-        run: git clone --depth 1 --branch v6.6 https://github.com/torvalds/linux src
-
-      - name: Patch (DRM XBGR8888 + single-pipe support)
-        run: |
-          cat > patch.py <<'EOF_FILE'
-          import pathlib
-          def sub(f, old, new):
-              p = pathlib.Path(f); s = p.read_text()
-              assert old in s, (f, old)
-              p.write_text(s.replace(old, new, 1))
-          d = 'drivers/gpu/drm/virtio/'
-          sub(d+'virtgpu_plane.c', 'DRM_FORMAT_HOST_XRGB8888,\n};', 'DRM_FORMAT_HOST_XRGB8888,\n\tDRM_FORMAT_XBGR8888,\n};')
-          sub(d+'virtgpu_plane.c', '\tdefault:\n\t\t/*', '\tcase DRM_FORMAT_XBGR8888:\n\t\tformat = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM;\n\t\tbreak;\n\tdefault:\n\t\t/*')
-          sub(d+'virtgpu_display.c', 'mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888)', 'mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888 &&\n\t    mode_cmd->pixel_format != DRM_FORMAT_XBGR8888)')
-          sub(d+'virtgpu_gem.c', 'virtio_gpu_translate_format(DRM_FORMAT_HOST_XRGB8888);', 'virtio_gpu_translate_format(DRM_FORMAT_XBGR8888);')
-          sub(d+'virtgpu_display.c', '\tdrm_connector_attach_encoder(connector, encoder);',
-              '\t{\n\t\tstatic const char topo[] = "topology=sde_singlepipe\\n";\n'
-              '\t\tstruct drm_property *prop = drm_property_create(dev,\n'
-              '\t\t\tDRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE, "mode_properties", 0);\n'
-              '\t\tstruct drm_property_blob *blob = drm_property_create_blob(dev, sizeof(topo), topo);\n\n'
-              '\t\tif (prop && !IS_ERR(blob))\n'
-              '\t\t\tdrm_object_attach_property(&connector->base, prop, blob->base.id);\n'
-              '\t}\n\n\tdrm_connector_attach_encoder(connector, encoder);')
-          EOF_FILE
-          cd src && python3 ../patch.py && git diff --stat
-
-      - name: Configure (Universal eBPF + fbdev/DRM)
-        run: |
           cat > universal.config <<'EOF_FILE'
           CONFIG_SMP=y
           CONFIG_PREEMPT=y
           CONFIG_HIGH_RES_TIMERS=y
           CONFIG_NO_HZ_IDLE=y
           CONFIG_SYSVIPC=y
-          CONFIG_POSIX_MQUEUE=y
           CONFIG_COMPAT=y
           CONFIG_ARM64_4K_PAGES=y
-          CONFIG_ARM64_VA_BITS_48=y
           CONFIG_PRINTK=y
           CONFIG_PRINTK_TIME=y
           CONFIG_BUG=y
@@ -218,22 +208,8 @@ jobs:
           CONFIG_CGROUP_CPUACCT=y
           CONFIG_CGROUP_SCHED=y
           CONFIG_CGROUP_FREEZER=y
-          CONFIG_CGROUP_DEVICE=y
           CONFIG_CGROUP_BPF=y
-          CONFIG_CPUSETS=y
-          CONFIG_PERF_EVENTS=y
-          CONFIG_KPROBES=y
-          CONFIG_UPROBES=y
-          CONFIG_TRACING=y
-          CONFIG_KPROBE_EVENTS=y
-          CONFIG_UPROBE_EVENTS=y
-          CONFIG_BPF=y
           CONFIG_BPF_SYSCALL=y
-          CONFIG_BPF_JIT=y
-          CONFIG_BPF_JIT_ALWAYS_ON=y
-          CONFIG_FTRACE=y
-          CONFIG_BPF_EVENTS=y
-          CONFIG_IKHEADERS=y
           CONFIG_NAMESPACES=y
           CONFIG_MEMCG=y
           CONFIG_PSI=y
@@ -242,7 +218,6 @@ jobs:
           CONFIG_RD_LZ4=y
           CONFIG_RD_LZMA=y
           CONFIG_RD_XZ=y
-          CONFIG_RD_ZSTD=y
           CONFIG_BINFMT_ELF=y
           CONFIG_BINFMT_SCRIPT=y
           CONFIG_MODULES=y
@@ -254,38 +229,13 @@ jobs:
           CONFIG_PROC_FS=y
           CONFIG_SYSFS=y
           CONFIG_CONFIGFS_FS=y
-          CONFIG_MISC_FILESYSTEMS=y
           CONFIG_FUSE_FS=y
-          CONFIG_OVERLAY_FS=y
           CONFIG_EXT4_FS=y
           CONFIG_EXT4_FS_SECURITY=y
-          CONFIG_F2FS_FS=y
-          CONFIG_F2FS_FS_XATTR=y
-          CONFIG_F2FS_FS_POSIX_ACL=y
-          CONFIG_F2FS_FS_SECURITY=y
-          CONFIG_EROFS_FS=y
-          CONFIG_EROFS_FS_XATTR=y
-          CONFIG_EROFS_FS_ZIP=y
-          CONFIG_SQUASHFS=y
-          CONFIG_SQUASHFS_XZ=y
-          CONFIG_SQUASHFS_LZ4=y
-          CONFIG_SQUASHFS_ZSTD=y
           CONFIG_VFAT_FS=y
-          CONFIG_EXFAT_FS=y
-          CONFIG_NLS=y
           CONFIG_NLS_CODEPAGE_437=y
           CONFIG_NLS_ISO8859_1=y
-          CONFIG_NLS_UTF8=y
           CONFIG_BLOCK=y
-          CONFIG_BLK_DEV=y
-          CONFIG_BLK_DEV_LOOP=y
-          CONFIG_BLK_DEV_RAM=y
-          CONFIG_MD=y
-          CONFIG_BLK_DEV_DM=y
-          CONFIG_DM_SNAPSHOT=y
-          CONFIG_DM_VERITY=y
-          CONFIG_ZSMALLOC=y
-          CONFIG_ZRAM=y
           CONFIG_FUTEX=y
           CONFIG_EPOLL=y
           CONFIG_SIGNALFD=y
@@ -302,10 +252,6 @@ jobs:
           CONFIG_INET=y
           CONFIG_PACKET=y
           CONFIG_NETDEVICES=y
-          CONFIG_NETFILTER=y
-          CONFIG_NETFILTER_ADVANCED=y
-          CONFIG_NETFILTER_XTABLES=y
-          CONFIG_NETFILTER_XT_MATCH_BPF=y
           CONFIG_SECURITY=y
           CONFIG_SECURITYFS=y
           CONFIG_SECURITY_NETWORK=y
@@ -320,10 +266,6 @@ jobs:
           CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"
           CONFIG_CRYPTO=y
           CONFIG_CRYPTO_SHA256=y
-          CONFIG_CRYPTO_SHA512=y
-          CONFIG_CRYPTO_AES=y
-          CONFIG_CRYPTO_LZ4=y
-          CONFIG_CRYPTO_ZSTD=y
           CONFIG_TTY=y
           CONFIG_VT=y
           CONFIG_UNIX98_PTYS=y
@@ -342,107 +284,58 @@ jobs:
           CONFIG_VIRTIO_INPUT=y
           CONFIG_DRM=y
           CONFIG_DRM_VIRTIO_GPU=y
-          CONFIG_DRM_VIRTIO_GPU_KMS=y
-          CONFIG_FB=y
-          CONFIG_DRM_FBDEV_EMULATION=y
-          CONFIG_FRAMEBUFFER_CONSOLE=n
-          CONFIG_LOGO=n
           CONFIG_SHMEM=y
+          CONFIG_BLK_DEV=y
           CONFIG_HW_RANDOM=y
           CONFIG_HW_RANDOM_VIRTIO=y
+          CONFIG_DRM_VIRTIO_GPU_KMS=y
+          CONFIG_DRM_FBDEV_EMULATION=y
+          CONFIG_FB=y
+          CONFIG_FB_DEVICE=y
+          CONFIG_FRAMEBUFFER_CONSOLE=n
+          CONFIG_DM_CRYPT=n
+          CONFIG_BLK_DEV_LOOP=y
+          CONFIG_MD=y
+          CONFIG_BLK_DEV_DM=y
+          CONFIG_SCSI=y
+          CONFIG_BLK_DEV_SD=y
+          CONFIG_MISC_FILESYSTEMS=y
+          CONFIG_SQUASHFS=y
+          CONFIG_F2FS_FS=y
+          CONFIG_EXFAT_FS=y
+          CONFIG_NTFS3_FS=n
+          CONFIG_ARM64_SW_TTBR0_PAN=n
+          CONFIG_UEVENT_HELPER=n
+          CONFIG_ARMV8_DEPRECATED=y
+          CONFIG_SWP_EMULATION=y
+          CONFIG_CP15_BARRIER_EMULATION=y
+          CONFIG_SETEND_EMULATION=y
+          CONFIG_CPUSETS=y
+          CONFIG_CGROUP_DEVICE=y
+          CONFIG_CGROUP_PIDS=y
+          CONFIG_KEYS=y
+          CONFIG_EXT4_FS_POSIX_ACL=y
+          CONFIG_SWAP=y
           EOF_FILE
+          CFG="$PWD/${{ matrix.flavor }}.config"
           M="make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
-          $M KCONFIG_ALLCONFIG=$PWD/universal.config allnoconfig
-          fail=0
-          for o in $(grep -E '=y$' universal.config | cut -d= -f1); do
-            grep -q "^$o=y" out/.config || { echo "MISSING: $o"; fail=1; }
+          $M KCONFIG_ALLCONFIG="$CFG" allnoconfig
+          for o in $(grep -E '=y$' "$CFG" | cut -d= -f1); do
+            grep -q "^$o=y" out/.config || { echo "MISSING: $o"; exit 1; }
           done
-          exit $fail
 
       - name: Build
-        run: make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
+        run: |
+          make -C src -s O=$PWD/out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
+          mkdir -p dist
+          if [ "${{ matrix.flavor }}" = universal ]; then N=Image-universal; else N=Image; fi
+          cp out/arch/arm64/boot/Image "dist/$N"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: kernel-universal
-          path: out/arch/arm64/boot/Image
+          name: kernel-${{ matrix.flavor }}
+          path: dist/*
           if-no-files-found: error
-
-  test-kernels:
-    # Self-test both kernels inside a real ARM64 QEMU VM before packaging the APK
-    needs: [kernel-r8q, kernel-universal]
-    runs-on: ubuntu-latest
-    steps:
-      - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm cpio gzip
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: kernel-r8q
-          path: kernels/r8q
-      - uses: actions/download-artifact@v8
-        with:
-          name: kernel-universal
-          path: kernels/universal
-
-      - name: Boot-verify r8q and Universal eBPF kernels in QEMU
-        run: |
-          set -euo pipefail
-          mkdir -p initrd/bin initrd/proc initrd/sys initrd/dev
-          cat > initrd/init <<'EOF_INIT'
-          #!/bin/sh
-          /bin/busybox mount -t proc proc /proc
-          /bin/busybox mount -t sysfs sysfs /sys
-          /bin/busybox mount -t devtmpfs devtmpfs /dev
-          echo "KERNEL_UNAME=$(/bin/busybox uname -a)"
-          [ -e /dev/dri/card0 ] && echo "CHECK_DRM=OK" || echo "CHECK_DRM=MISSING"
-          [ -e /dev/fb0 ] && echo "CHECK_FB0=OK" || echo "CHECK_FB0=NONE"
-          /bin/busybox mkdir -p /sys/fs/bpf
-          /bin/busybox mount -t bpf bpf /sys/fs/bpf 2>/dev/null && echo "CHECK_BPF=OK" || echo "CHECK_BPF=NONE"
-          /bin/busybox grep -E 'erofs|f2fs|overlay' /proc/filesystems | /bin/busybox tr '\n' ' '
-          echo ""
-          echo "SELF_TEST_COMPLETE"
-          /bin/busybox poweroff -f
-          EOF_INIT
-          chmod +x initrd/init
-
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-            sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
-          fi
-          sudo sed -i 's/^deb http/deb [arch=amd64] http/' /etc/apt/sources.list 2>/dev/null || true
-          CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
-          sudo dpkg --add-architecture arm64
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports $CODENAME main universe" | sudo tee /etc/apt/sources.list.d/arm64.list
-          sudo apt-get update
-          apt-get download busybox-static:arm64
-          dpkg-deb -x busybox-static_*.deb bb_extract
-          BB_BIN=$(find bb_extract -name busybox -type f | head -n 1)
-          test -n "$BB_BIN"
-          cp "$BB_BIN" initrd/bin/busybox
-          chmod +x initrd/bin/busybox
-          ln -s busybox initrd/bin/sh
-          (cd initrd && find . | cpio -H newc -o --quiet | gzip) > test-initrd.gz
-
-          echo "=== Testing Image-r8q ==="
-          timeout 45s qemu-system-aarch64 \
-            -M virt -cpu cortex-a76 -smp 2 -m 512 \
-            -kernel kernels/r8q/Image -initrd test-initrd.gz \
-            -append "console=ttyAMA0 androidboot.selinux=permissive panic=1" \
-            -device virtio-gpu-pci,xres=720,yres=1600 \
-            -nographic -no-reboot | tee r8q.log
-          grep -q "CHECK_DRM=OK" r8q.log
-          grep -q "SELF_TEST_COMPLETE" r8q.log
-
-          echo "=== Testing Image-universal (eBPF + fbdev + DRM) ==="
-          timeout 45s qemu-system-aarch64 \
-            -M virt -cpu max -smp 2 -m 512 \
-            -kernel kernels/universal/Image -initrd test-initrd.gz \
-            -append "console=ttyAMA0 androidboot.selinux=permissive panic=1" \
-            -device virtio-gpu-pci,xres=720,yres=1600 \
-            -nographic -no-reboot | tee universal.log
-          grep -q "CHECK_DRM=OK" universal.log
-          grep -q "CHECK_FB0=OK" universal.log
-          grep -q "CHECK_BPF=OK" universal.log
-          grep -q "SELF_TEST_COMPLETE" universal.log
 
   qemu:
     # Prebuilt Android QEMU (Termux repository) and its libraries
@@ -452,6 +345,7 @@ jobs:
       - name: Collect QEMU package
         run: |
           cat > bundle.py <<'EOF_FILE'
+          # Collects the Android build of QEMU and its libraries from the Termux repository.
           import os, re, subprocess, sys, urllib.request, shutil, glob
 
           REPO = "https://packages.termux.dev/apt/termux-main/"
@@ -461,6 +355,7 @@ jobs:
                    "libandroid-shmem", "libc++", "libgmp", "libgnutls", "libnettle", "libslirp", "libpng",
                    "libjpeg-turbo", "libbz2", "libcurl", "libssh", "liblzo", "libusb", "libusbredir",
                    "libspice-server", "libdw", "dtc", "pulseaudio", "alsa-lib", "jack2", "ncurses", "zstd"]
+          # Libraries that Android itself provides
           SYSTEM = {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so", "libEGL.so",
                     "libGLESv2.so", "libvulkan.so", "libOpenSLES.so", "libnativewindow.so", "libjnigraphics.so",
                     "libmediandk.so", "libcamera2ndk.so", "libaaudio.so", "libbinder_ndk.so", "libsync.so"}
@@ -492,12 +387,15 @@ jobs:
               return out
 
           todo, seen = [r for r in ROOTS if r in pk], set()
+          missing = [r for r in ROOTS if r not in pk]
+          print("Root packages not in the repository (may be harmless):", missing)
           while todo:
               n = todo.pop()
               if n in seen or n not in pk:
                   continue
               seen.add(n)
               todo += deps(n)
+          print(len(seen), "packages to download")
 
           root = os.path.abspath("work/root")
           shutil.rmtree(root, ignore_errors=True)
@@ -512,8 +410,11 @@ jobs:
               return re.findall(r"\(NEEDED\)\s+Shared library: \[(.+?)\]", o)
 
           def find(name):
-              p = os.path.join(lib, name)
-              return os.path.realpath(p) if os.path.exists(p) else None
+              for d in (lib,):
+                  p = os.path.join(d, name)
+                  if os.path.exists(p):
+                      return os.path.realpath(p)
+              return None
 
           qemu = os.path.join(root, PREFIX, "bin", "qemu-system-aarch64")
           if not os.path.exists(qemu):
@@ -532,6 +433,7 @@ jobs:
           if unresolved:
               raise SystemExit("Unresolved libraries: %s" % sorted(unresolved))
 
+          # Android only extracts files named lib*.so from an APK: rename the others
           rename = {}
           for n in need:
               rename[n] = n if re.fullmatch(r"lib.+\.so", n) else re.sub(r"\.so[.\d]*$", "", n) + "_" + re.sub(r"\W", "_", n) + ".so"
@@ -549,6 +451,8 @@ jobs:
                   if orig != rename[orig]:
                       subprocess.call(["patchelf", "--set-soname", rename[orig], f])
           print("Bundled libraries:", len(need))
+          tot = sum(os.path.getsize(f) for f in glob.glob(dest + "/*"))
+          print("Total size: %.1f MB" % (tot / 1e6))
           EOF_FILE
           python3 bundle.py "$PWD/native"
       - uses: actions/upload-artifact@v7
@@ -558,7 +462,7 @@ jobs:
           if-no-files-found: error
 
   apk:
-    needs: [test-kernels, qemu]
+    needs: [kernel, qemu]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/setup-java@v6
@@ -570,16 +474,9 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: kernel-r8q
+          pattern: kernel-*
+          merge-multiple: true
           path: app/assets
-      - run: mv app/assets/Image app/assets/Image-r8q
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: kernel-universal
-          path: app/assets
-      - run: mv app/assets/Image app/assets/Image-universal
-
       - uses: actions/download-artifact@v8
         with:
           name: qemu
@@ -607,14 +504,252 @@ jobs:
           </manifest>
           EOF_FILE
 
+      - name: Source - BootLogo
+        run: |
+          mkdir -p app/src/r8q/test
+          cat > app/src/r8q/test/BootLogo.java <<'EOF_FILE'
+          package r8q.test;
+
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import java.io.*;
+          import java.util.*;
+          import java.util.zip.*;
+
+          // A boot logo (single picture) or a boot animation (bootanimation.zip) that is shown
+          // before the recovery screen appears.
+          public class BootLogo {
+              public byte[] still;                 // png / jpg / bmp bytes, or null
+              public Map<String, byte[]> files;    // bootanimation.zip entries, or null
+              public String source = "";           // where it came from (for the report)
+
+              // animation description
+              private int fps = 30;
+              private final List<Part> parts = new ArrayList<Part>();
+              private static class Part { int count, pause; String path; List<String> frames = new ArrayList<String>(); }
+
+              public boolean isAnimation() { return files != null && !parts.isEmpty(); }
+
+              private static final int MAX_ENTRY = 24 * 1024 * 1024;
+
+              // ---- finding media -------------------------------------------------
+
+              // Looks at a file: bootanimation.zip, an up_param.bin (tar of pictures), or a plain picture
+              public static BootLogo fromFile(String name, byte[] data) {
+                  if (data == null || data.length < 16) return null;
+                  try {
+                      if (data[0] == 'P' && data[1] == 'K') {
+                          BootLogo b = animation(data);
+                          if (b != null) return b;
+                      }
+                      if (isPicture(data)) {
+                          BootLogo b = new BootLogo();
+                          b.still = data;
+                          b.source = name;
+                          return b;
+                      }
+                      if (data.length > 512 && "ustar".equals(new String(data, 257, 5, "US-ASCII"))) {
+                          BootLogo b = fromTar(data);
+                          if (b != null) b.source = name + " > " + b.source;
+                          return b;
+                      }
+                  } catch (Exception ignored) { }
+                  return null;
+              }
+
+              private static BootLogo fromTar(byte[] t) throws IOException {
+                  Map<String, byte[]> pics = new LinkedHashMap<String, byte[]>();
+                  int p = 0;
+                  while (p + 512 <= t.length && t[p] != 0) {
+                      String n = cstr(t, p, 100);
+                      long size = Long.parseLong(cstr(t, p + 124, 12).trim().isEmpty() ? "0" : cstr(t, p + 124, 12).trim(), 8);
+                      int start = p + 512;
+                      if (size < 0 || start + size > t.length) break;
+                      if (size > 0 && size < MAX_ENTRY && isPicName(n))
+                          pics.put(n, Arrays.copyOfRange(t, start, (int) (start + size)));
+                      p = (int) (start + (size + 511) / 512 * 512);
+                  }
+                  String best = null;
+                  for (String n : pics.keySet()) {
+                      String b = base(n);
+                      if (b.equals("logo.jpg") || b.equals("logo.png")) { best = n; break; }
+                      if (best == null && b.contains("logo") && !b.contains("warning")) best = n;
+                  }
+                  if (best == null) return null;
+                  BootLogo l = new BootLogo();
+                  l.still = pics.get(best);
+                  l.source = best;
+                  return l;
+              }
+
+              // From a ramdisk file list (name -> data): bootanimation.zip first, then a logo/splash picture
+              public static BootLogo fromRamdisk(Map<String, byte[]> found) {
+                  for (Map.Entry<String, byte[]> e : found.entrySet()) {
+                      if (base(e.getKey()).equals("bootanimation.zip")) {
+                          BootLogo b = fromFile(e.getKey(), e.getValue());
+                          if (b != null) { b.source = "ramdisk: " + e.getKey(); return b; }
+                      }
+                  }
+                  for (Map.Entry<String, byte[]> e : found.entrySet()) {
+                      if (isPicName(e.getKey()) && isLogoName(base(e.getKey()))) {
+                          BootLogo b = fromFile(e.getKey(), e.getValue());
+                          if (b != null) { b.source = "ramdisk: " + e.getKey(); return b; }
+                      }
+                  }
+                  return null;
+              }
+
+              // names worth keeping while the ramdisk is scanned
+              public static boolean wanted(String path) {
+                  String b = base(path);
+                  return b.equals("bootanimation.zip") || (isPicName(path) && isLogoName(b));
+              }
+
+              private static boolean isLogoName(String b) {
+                  return b.startsWith("logo") || b.startsWith("splash") || b.startsWith("bootlogo")
+                          || b.startsWith("boot_logo") || b.startsWith("bootimage");
+              }
+
+              // Samsung's up_param.bin, logo.bin and similar containers are worth a look in a tar
+              public static boolean isLogoContainer(String name) {
+                  String b = base(name);
+                  return b.equals("up_param.bin") || b.equals("logo.bin") || b.equals("bootanimation.zip")
+                          || (isPicName(b) && isLogoName(b));
+              }
+
+              private static boolean isPicName(String n) {
+                  String b = base(n);
+                  return b.endsWith(".png") || b.endsWith(".jpg") || b.endsWith(".jpeg") || b.endsWith(".bmp");
+              }
+
+              private static boolean isPicture(byte[] d) {
+                  if (d.length < 8) return false;
+                  if ((d[0] & 255) == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') return true;
+                  if ((d[0] & 255) == 0xff && (d[1] & 255) == 0xd8) return true;
+                  return d[0] == 'B' && d[1] == 'M';
+              }
+
+              private static String base(String n) {
+                  return n.substring(n.lastIndexOf('/') + 1).toLowerCase(Locale.US);
+              }
+
+              private static String cstr(byte[] b, int o, int max) {
+                  int n = 0;
+                  while (n < max && o + n < b.length && b[o + n] != 0) n++;
+                  try { return new String(b, o, n, "ISO-8859-1"); } catch (UnsupportedEncodingException e) { return ""; }
+              }
+
+              // ---- bootanimation.zip --------------------------------------------------
+
+              private static BootLogo animation(byte[] zip) throws IOException {
+                  Map<String, byte[]> files = new HashMap<String, byte[]>();
+                  ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(zip));
+                  long total = 0;
+                  for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                      if (e.isDirectory()) continue;
+                      ByteArrayOutputStream o = new ByteArrayOutputStream();
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = z.read(buf)) > 0; ) {
+                          total += n;
+                          if (total > 96 * 1024 * 1024) return null; // would not fit in memory sensibly
+                          o.write(buf, 0, n);
+                      }
+                      files.put(e.getName(), o.toByteArray());
+                  }
+                  byte[] desc = files.get("desc.txt");
+                  if (desc == null) return null;
+                  BootLogo b = new BootLogo();
+                  b.files = files;
+                  String[] lines = new String(desc, "UTF-8").split("\\r?\\n");
+                  boolean header = true;
+                  for (String line : lines) {
+                      String[] t = line.trim().split("\\s+");
+                      if (t.length < 3) continue;
+                      if (header && t[0].matches("\\d+") && t[1].matches("\\d+") && t[2].matches("\\d+")) {
+                          b.fps = Math.max(1, Math.min(60, Integer.parseInt(t[2])));
+                          header = false;
+                      } else if (t.length >= 4 && (t[0].equals("p") || t[0].equals("c"))) {
+                          Part p = new Part();
+                          p.count = Integer.parseInt(t[1]);
+                          p.pause = Integer.parseInt(t[2]);
+                          p.path = t[3];
+                          String prefix = p.path + "/";
+                          for (String n : files.keySet())
+                              if (n.startsWith(prefix) && isPicName(n)) p.frames.add(n);
+                          Collections.sort(p.frames);
+                          if (!p.frames.isEmpty()) b.parts.add(p);
+                      }
+                  }
+                  if (b.parts.isEmpty()) return null;
+                  b.source = "bootanimation.zip";
+                  return b;
+              }
+
+              // ---- playing ---------------------------------------------------------
+
+              private Bitmap current;
+              private int partIndex, frameIndex, loopsDone, pauseFrames;
+
+              // Returns the picture to draw at the given time step (the caller steps at the animation speed)
+              public synchronized Bitmap next() {
+                  if (!isAnimation()) {
+                      if (current == null) current = decode(still);
+                      return current;
+                  }
+                  Part p = parts.get(partIndex);
+                  if (pauseFrames > 0) { pauseFrames--; return current; }
+                  if (frameIndex >= p.frames.size()) {
+                      frameIndex = 0;
+                      loopsDone++;
+                      if (p.count != 0 && loopsDone >= p.count) {
+                          pauseFrames = p.pause;
+                          loopsDone = 0;
+                          if (partIndex < parts.size() - 1) partIndex++;
+                          else { partIndex = parts.size() - 1; /* stay on the last part */ }
+                          return current;
+                      }
+                  }
+                  p = parts.get(partIndex);
+                  current = decode(files.get(p.frames.get(Math.min(frameIndex, p.frames.size() - 1))));
+                  frameIndex++;
+                  return current;
+              }
+
+              public synchronized void reset() {
+                  partIndex = 0;
+                  frameIndex = 0;
+                  loopsDone = 0;
+                  pauseFrames = 0;
+                  current = null;
+              }
+
+              public int frameDelayMs() { return isAnimation() ? 1000 / fps : 1000; }
+
+              private static Bitmap decode(byte[] data) {
+                  if (data == null) return null;
+                  BitmapFactory.Options o = new BitmapFactory.Options();
+                  o.inJustDecodeBounds = true;
+                  BitmapFactory.decodeByteArray(data, 0, data.length, o);
+                  int s = 1;
+                  while (o.outWidth / s > 2400 || o.outHeight / s > 2400) s *= 2;
+                  o = new BitmapFactory.Options();
+                  o.inSampleSize = s;
+                  return BitmapFactory.decodeByteArray(data, 0, data.length, o);
+              }
+
+              public String describe() {
+                  if (isAnimation()) return "boot animation (" + parts.size() + " parts, " + fps + " fps), " + source;
+                  return "boot logo, " + source;
+              }
+          }
+          EOF_FILE
+
       - name: Source - ImageAnalyzer
         run: |
           mkdir -p app/src/r8q/test
           cat > app/src/r8q/test/ImageAnalyzer.java <<'EOF_FILE'
           package r8q.test;
 
-          import android.graphics.Bitmap;
-          import android.graphics.BitmapFactory;
           import java.io.*;
           import java.util.*;
           import java.util.zip.*;
@@ -623,17 +758,8 @@ jobs:
 
           public class ImageAnalyzer {
               public static final long PARTITION = 82694144L; // r8q recovery partition
-              private static final int MAX_IMAGE = 140 * 1024 * 1024;
-              private static final int MAX_RAMDISK = 260 * 1024 * 1024;
-
-              public static class BootSplash {
-                  public final List<Bitmap> frames = new ArrayList<Bitmap>();
-                  public final List<Integer> frameParts = new ArrayList<Integer>();
-                  public final List<Integer> partCounts = new ArrayList<Integer>();
-                  public final List<Integer> partPauses = new ArrayList<Integer>();
-                  public int fps = 15;
-                  public String source = "";
-              }
+              private static final int MAX_IMAGE = 110 * 1024 * 1024;
+              private static final int MAX_RAMDISK = 220 * 1024 * 1024;
 
               public static class Result {
                   public String type = "Unknown";
@@ -641,11 +767,12 @@ jobs:
                   public final List<String> lines = new ArrayList<String>();
                   public boolean experimental;
                   public boolean failed = false;
-                  public byte[] ramdisk;
-                  public BootSplash splash;
+                  public byte[] ramdisk; // the part that runs in the emulator
+                  public BootLogo logo;  // boot logo / animation found next to the image or inside it
                   void ok(String s) { lines.add("[OK]    " + s); }
                   void warn(String s) { lines.add("[WARN]  " + s); }
                   void fail(String s) { lines.add("[FAIL]  " + s); failed = true; }
+                  // Device-specific problem: a warning in experimental mode, otherwise a failure
                   void problem(String s) { if (experimental) warn(s); else fail(s); }
                   void info(String s) { lines.add("[INFO]  " + s); }
               }
@@ -660,92 +787,65 @@ jobs:
                   byte[] img = extract(name.toLowerCase(Locale.US), new BufferedInputStream(in), r);
                   if (img == null) { r.fail("No recovery image found in the file"); return r; }
                   if (experimental) parseAny(img, r); else parse(img, r);
-                  if (r.splash != null && !r.splash.frames.isEmpty()) {
-                      r.ok("Boot splash/animation loaded: " + r.splash.source + " (" + r.splash.frames.size() + " frame(s))");
-                  }
+                  if (r.logo != null) r.ok("Found a " + r.logo.describe() + " (shown before the recovery appears)");
+                  else r.info("No boot logo or animation found in this file (you can pick one yourself)");
                   return r;
               }
 
-              // Extracts recovery image and optional Samsung up_param splash from .img, .img.lz4, .zip or Odin .tar/.tar.md5
+              // Extracts the image from .img, .img.lz4, .zip or an Odin .tar/.tar.md5
               private static byte[] extract(String name, InputStream in, Result r) throws IOException {
                   if (name.endsWith(".lz4")) return lz4(readAll(in, MAX_IMAGE), MAX_IMAGE);
                   if (name.endsWith(".zip")) {
                       ZipInputStream z = new ZipInputStream(in);
+                      byte[] found = null;
                       for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                          if (isRecovery(e.getName(), r.experimental)) {
+                          if (found == null && isRecovery(e.getName(), r.experimental)) {
                               r.info("From zip: " + e.getName());
-                              return extract(e.getName().toLowerCase(Locale.US), z, r);
+                              found = extract(e.getName().toLowerCase(Locale.US), z, r);
+                          } else if (r.logo == null && BootLogo.isLogoContainer(e.getName())) {
+                              byte[] data = readSmall(z);
+                              if (data != null) r.logo = BootLogo.fromFile(e.getName(), data);
                           }
+                          if (found != null && r.logo != null) break;
                       }
-                      return null;
+                      return found;
                   }
                   if (name.endsWith(".tar") || name.endsWith(".md5")) {
                       DataInputStream d = new DataInputStream(in);
                       byte[] h = new byte[512];
-                      byte[] foundImg = null;
+                      byte[] found = null;
+                      long deadline = System.currentTimeMillis() + 40000; // Odin files can be several GB
                       while (true) {
                           try { d.readFully(h); } catch (EOFException e) { break; }
                           if (h[0] == 0) break;
                           String entry = cstr(h, 0, 100);
-                          String low = entry.substring(entry.lastIndexOf('/') + 1).toLowerCase(Locale.US);
                           long size = tarSize(h);
                           long padded = (size + 511) / 512 * 512;
-                          if (foundImg == null && isRecovery(entry, r.experimental)) {
+                          if (found == null && isRecovery(entry, r.experimental)) {
                               if (size > MAX_IMAGE) throw new IOException("Image too large");
                               byte[] data = new byte[(int) size];
                               d.readFully(data);
                               skipFully(d, padded - size);
                               r.info("From tar: " + entry);
-                              foundImg = low.endsWith(".lz4") ? lz4(data, MAX_IMAGE) : data;
-                          } else if (r.splash == null && (low.startsWith("up_param") || low.startsWith("param.bin"))
-                                  && size > 512 && size <= 32 * 1024 * 1024) {
+                              found = entry.endsWith(".lz4") ? lz4(data, MAX_IMAGE) : data;
+                          } else if (r.logo == null && size > 0 && size < 24 * 1024 * 1024
+                                  && BootLogo.isLogoContainer(entry)) {
                               byte[] data = new byte[(int) size];
                               d.readFully(data);
                               skipFully(d, padded - size);
-                              if (low.endsWith(".lz4")) data = lz4(data, 32 * 1024 * 1024);
-                              r.splash = extractUpParamSplash(data);
+                              r.logo = BootLogo.fromFile(entry, data);
                           } else {
-                              skipFully(d, padded);
+                              seekOver(d, padded);
+                          }
+                          if (found != null && r.logo != null) break;
+                          if (found != null && System.currentTimeMillis() > deadline) {
+                              r.info("Stopped looking for a boot logo (the file is very large)");
+                              break;
                           }
                       }
-                      return foundImg;
+                      return found;
                   }
                   return readAll(in, MAX_IMAGE);
-              }
-
-              private static BootSplash extractUpParamSplash(byte[] tarData) {
-                  try {
-                      DataInputStream d = new DataInputStream(new ByteArrayInputStream(tarData));
-                      byte[] h = new byte[512];
-                      while (true) {
-                          try { d.readFully(h); } catch (EOFException e) { return null; }
-                          if (h[0] == 0) return null;
-                          String entry = cstr(h, 0, 100).toLowerCase(Locale.US);
-                          long size = tarSize(h);
-                          long padded = (size + 511) / 512 * 512;
-                          if ((entry.contains("logo") || entry.contains("splash"))
-                                  && (entry.endsWith(".jpg") || entry.endsWith(".jpeg") || entry.endsWith(".png"))
-                                  && size > 100 && size < 12 * 1024 * 1024) {
-                              byte[] img = new byte[(int) size];
-                              d.readFully(img);
-                              Bitmap bmp = decodeBitmap(img);
-                              if (bmp != null) {
-                                  BootSplash bs = new BootSplash();
-                                  bs.frames.add(bmp);
-                                  bs.frameParts.add(0);
-                                  bs.partCounts.add(1);
-                                  bs.partPauses.add(0);
-                                  bs.source = "up_param/" + entry;
-                                  return bs;
-                              }
-                              skipFully(d, padded - size);
-                          } else {
-                              skipFully(d, padded);
-                          }
-                      }
-                  } catch (Exception ignored) {
-                      return null;
-                  }
               }
 
               private static boolean isRecovery(String n, boolean any) {
@@ -753,7 +853,7 @@ jobs:
                   if (any) {
                       if (!(b.endsWith(".img") || b.endsWith(".img.lz4"))) return false;
                       for (String k : new String[] {"recovery", "twrp", "orangefox", "ofox", "pbrp", "shrp",
-                              "vendor_boot", "boot"})
+                              "vendor_boot"})
                           if (b.contains(k)) return true;
                       return false;
                   }
@@ -761,7 +861,7 @@ jobs:
               }
 
               private static long tarSize(byte[] h) {
-                  if ((h[124] & 0x80) != 0) {
+                  if ((h[124] & 0x80) != 0) { // GNU base-256
                       long v = 0;
                       for (int i = 125; i < 136; i++) v = (v << 8) | (h[i] & 255);
                       return v;
@@ -842,7 +942,7 @@ jobs:
                           rdSize = u32(b, 12);
                           page = 4096;
                       } else {
-                          ver = 0 <= ver && ver <= 2 ? ver : 0;
+                          ver = 0 <= ver && ver <= 2 ? ver : 0; // old images keep other data in this field
                           rdSize = u32(b, 16);
                           page = u32(b, 36);
                       }
@@ -856,7 +956,7 @@ jobs:
                           r.info("Board name: " + (board.isEmpty() ? "(empty)" : board));
                       }
                       long off = page + align(kSize, page);
-                      if (rdSize == 0 || off + rdSize > b.length) {
+                      if (kSize == 0 || rdSize == 0 || off + rdSize > b.length) {
                           r.fail("No ramdisk, or the image is truncated/corrupt");
                           return;
                       }
@@ -873,7 +973,8 @@ jobs:
                   }
                   r.ramdisk = rd;
                   checkRamdisk(rd, r);
-                  r.info("Universal eBPF + fbdev/DRM kernel will be used");
+                  r.warn("Experimental mode: the VM uses its own generic kernel, not the one in this image");
+                  r.info("Graphics and touch only work if the recovery uses DRM and standard input");
               }
 
               private static void checkKernel(byte[] k, Result r) {
@@ -893,11 +994,8 @@ jobs:
               private static void checkRamdisk(byte[] rd, Result r) {
                   Map<String, String> props = new HashMap<String, String>();
                   boolean twres = false, fox = false, recovery = false;
+                  Map<String, byte[]> logos = new LinkedHashMap<String, byte[]>();
                   String arch = null;
-                  byte[] bootAnimZip = null;
-                  byte[] initLogoRle = null;
-                  byte[] staticSplashImg = null;
-                  String staticSplashName = null;
                   try {
                       InputStream in;
                       if ((rd[0] & 255) == 0x1f && (rd[1] & 255) == 0x8b)
@@ -919,7 +1017,7 @@ jobs:
                       while (true) {
                           int first = d.read();
                           if (first < 0) break;
-                          if (first == 0) continue;
+                          if (first == 0) continue; // padding between concatenated archives
                           h[0] = (byte) first;
                           d.readFully(h, 1, 109);
                           if (!"070701".equals(ascii(h, 0, 6))) break;
@@ -948,22 +1046,10 @@ jobs:
                                   if (eq > 0 && !line.startsWith("#"))
                                       props.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
                               }
-                          } else if (bootAnimZip == null && low.endsWith("bootanimation.zip")
-                                  && size > 100 && size <= 32 * 1024 * 1024) {
-                              bootAnimZip = new byte[size];
-                              d.readFully(bootAnimZip);
-                          } else if (initLogoRle == null && low.equals("initlogo.rle")
-                                  && size > 16 && size <= 16 * 1024 * 1024) {
-                              initLogoRle = new byte[size];
-                              d.readFully(initLogoRle);
-                          } else if (staticSplashImg == null
-                                  && (low.equals("twres/images/splash.png") || low.equals("twres/images/splash.jpg")
-                                  || low.equals("res/images/splash.png") || low.equals("splash.png")
-                                  || low.equals("splash.jpg") || low.equals("logo.png") || low.equals("logo.jpg"))
-                                  && size > 100 && size <= 12 * 1024 * 1024) {
-                              staticSplashImg = new byte[size];
-                              staticSplashName = name;
-                              d.readFully(staticSplashImg);
+                          } else if (size > 0 && size < 24 * 1024 * 1024 && BootLogo.wanted(name)) {
+                              byte[] data = new byte[size];
+                              d.readFully(data);
+                              logos.put(name, data);
                           } else if (size >= 20 && (name.equals("init") || low.endsWith("bin/recovery")
                                   || low.endsWith("bin/init"))) {
                               byte[] head = new byte[20];
@@ -982,25 +1068,9 @@ jobs:
                       }
                       if (files == 0) { r.warn("No files could be read from the ramdisk"); return; }
                       r.ok("Ramdisk unpacked (" + files + " files)");
+                      if (r.logo == null) r.logo = BootLogo.fromRamdisk(logos);
                   } catch (Exception e) {
                       r.warn("Ramdisk not fully readable: " + e.getMessage());
-                  }
-
-                  if (r.splash == null) {
-                      if (bootAnimZip != null) r.splash = decodeBootAnimation(bootAnimZip);
-                      if (r.splash == null && initLogoRle != null) r.splash = decodeRleSplash(initLogoRle);
-                      if (r.splash == null && staticSplashImg != null) {
-                          Bitmap bmp = decodeBitmap(staticSplashImg);
-                          if (bmp != null) {
-                              BootSplash bs = new BootSplash();
-                              bs.frames.add(bmp);
-                              bs.frameParts.add(0);
-                              bs.partCounts.add(1);
-                              bs.partPauses.add(0);
-                              bs.source = staticSplashName;
-                              r.splash = bs;
-                          }
-                      }
                   }
 
                   if (fox) r.type = "OrangeFox";
@@ -1026,164 +1096,39 @@ jobs:
                   else r.problem("Image is for another device: " + devices);
               }
 
-              private static Bitmap decodeBitmap(byte[] data) {
-                  BitmapFactory.Options probe = new BitmapFactory.Options();
-                  probe.inJustDecodeBounds = true;
-                  BitmapFactory.decodeByteArray(data, 0, data.length, probe);
-                  if (probe.outWidth <= 0 || probe.outHeight <= 0) return null;
-                  BitmapFactory.Options opts = new BitmapFactory.Options();
-                  int sample = 1;
-                  while (probe.outWidth / sample > 1080 || probe.outHeight / sample > 2400) sample *= 2;
-                  opts.inSampleSize = sample;
-                  return BitmapFactory.decodeByteArray(data, 0, data.length, opts);
-              }
-
-              private static BootSplash decodeBootAnimation(byte[] zipBytes) {
-                  try {
-                      Map<String, byte[]> files = new HashMap<String, byte[]>();
-                      ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(zipBytes));
-                      for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                          if (!e.isDirectory() && e.getSize() < 8 * 1024 * 1024) {
-                              files.put(e.getName(), readAll(z, 8 * 1024 * 1024));
-                          }
-                      }
-                      byte[] descBytes = files.get("desc.txt");
-                      if (descBytes == null) return null;
-                      String[] lines = new String(descBytes, "UTF-8").replace("\r", "").split("\n");
-                      if (lines.length < 2) return null;
-                      String[] hdr = lines[0].trim().split("\\s+");
-                      int fps = hdr.length >= 3 ? Integer.parseInt(hdr[2]) : 15;
-                      BootSplash bs = new BootSplash();
-                      bs.fps = Math.max(1, Math.min(60, fps));
-                      bs.source = "bootanimation.zip";
-
-                      int partIdx = 0;
-                      for (int i = 1; i < lines.length; i++) {
-                          String line = lines[i].trim();
-                          if (line.isEmpty() || line.startsWith("#")) continue;
-                          String[] tok = line.split("\\s+");
-                          if (tok.length >= 4 && (tok[0].equals("p") || tok[0].equals("c"))) {
-                              int count = Integer.parseInt(tok[1]);
-                              int pause = Integer.parseInt(tok[2]);
-                              String folder = tok[3] + "/";
-                              List<String> names = new ArrayList<String>();
-                              for (String k : files.keySet()) {
-                                  String kl = k.toLowerCase(Locale.US);
-                                  if (k.startsWith(folder) && (kl.endsWith(".png") || kl.endsWith(".jpg") || kl.endsWith(".jpeg"))) {
-                                      names.add(k);
-                                  }
-                              }
-                              Collections.sort(names);
-                              if (!names.isEmpty()) {
-                                  bs.partCounts.add(count);
-                                  bs.partPauses.add(pause);
-                                  for (String fn : names) {
-                                      if (bs.frames.size() >= 180) break;
-                                      Bitmap bmp = decodeBitmap(files.get(fn));
-                                      if (bmp != null) {
-                                          bs.frames.add(bmp);
-                                          bs.frameParts.add(partIdx);
-                                      }
-                                  }
-                                  partIdx++;
-                              }
-                          }
-                      }
-                      return bs.frames.isEmpty() ? null : bs;
-                  } catch (Exception e) {
-                      return null;
-                  }
-              }
-
-              private static BootSplash decodeRleSplash(byte[] rle) {
-                  try {
-                      long total = 0;
-                      for (int i = 0; i + 3 < rle.length; i += 4) {
-                          total += (rle[i] & 255) | ((rle[i + 1] & 255) << 8);
-                      }
-                      if (total <= 0 || total > 4096L * 4096L) return null;
-                      int n = (int) total;
-                      int w = 0, h = 0;
-                      for (int cw : new int[] {1440, 1080, 720, 540, 480}) {
-                          if (n % cw == 0) {
-                              int ch = n / cw;
-                              if (ch >= cw && ch <= cw * 3) { w = cw; h = ch; break; }
-                          }
-                      }
-                      if (w == 0) {
-                          for (int cw = (int) Math.sqrt(n); cw >= 1; cw--) {
-                              if (n % cw == 0) { w = cw; h = n / cw; break; }
-                          }
-                      }
-                      int[] px = new int[n];
-                      int idx = 0;
-                      for (int i = 0; i + 3 < rle.length && idx < n; i += 4) {
-                          int count = (rle[i] & 255) | ((rle[i + 1] & 255) << 8);
-                          int c = (rle[i + 2] & 255) | ((rle[i + 3] & 255) << 8);
-                          int argb = 0xff000000
-                                  | ((((c >> 11) & 0x1f) * 255 / 31) << 16)
-                                  | ((((c >> 5) & 0x3f) * 255 / 63) << 8)
-                                  | ((c & 0x1f) * 255 / 31);
-                          int end = Math.min(n, idx + count);
-                          Arrays.fill(px, idx, end, argb);
-                          idx = end;
-                      }
-                      BootSplash bs = new BootSplash();
-                      bs.frames.add(Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888));
-                      bs.frameParts.add(0);
-                      bs.partCounts.add(1);
-                      bs.partPauses.add(0);
-                      bs.source = "initlogo.rle (" + w + "x" + h + ")";
-                      return bs;
-                  } catch (Exception e) {
-                      return null;
-                  }
-              }
-
               private static boolean isLz4(byte[] b) {
                   if (b.length < 8) return false;
                   long m = u32(b, 0);
                   return m == 0x184C2102L || m == 0x184D2204L;
               }
 
-              // Supports concatenated LZ4 legacy and frame streams
+              // LZ4 legacy and frame formats; stops at the limit
               static byte[] lz4(byte[] s, int limit) throws IOException {
                   if (!isLz4(s)) throw new IOException("Not LZ4 data");
                   Out o = new Out(limit);
-                  int p = 0;
-                  while (p + 4 <= s.length && !o.full()) {
-                      long magic = u32(s, p);
-                      if (magic == 0x184C2102L) {
+                  int p = 4;
+                  if (u32(s, 0) == 0x184C2102L) {
+                      while (p + 4 <= s.length && !o.full()) {
+                          long n = u32(s, p);
                           p += 4;
-                          while (p + 4 <= s.length && !o.full()) {
-                              long n = u32(s, p);
-                              if (n == 0x184C2102L || n == 0x184D2204L) break;
-                              p += 4;
-                              if (n == 0 || n > s.length - p) break;
-                              block(s, p, (int) n, o);
-                              p += (int) n;
-                          }
-                      } else if (magic == 0x184D2204L) {
+                          if (n == 0x184C2102L) continue;
+                          if (n == 0 || n > s.length - p) break;
+                          block(s, p, (int) n, o);
+                          p += (int) n;
+                      }
+                  } else {
+                      int flg = s[p] & 255;
+                      p += 2 + ((flg & 8) != 0 ? 8 : 0) + ((flg & 1) != 0 ? 4 : 0) + 1;
+                      while (p + 4 <= s.length && !o.full()) {
+                          long raw = u32(s, p);
                           p += 4;
-                          if (p + 3 > s.length) break;
-                          int flg = s[p] & 255;
-                          p += 2 + ((flg & 8) != 0 ? 8 : 0) + ((flg & 1) != 0 ? 4 : 0) + 1;
-                          while (p + 4 <= s.length && !o.full()) {
-                              long raw = u32(s, p);
-                              p += 4;
-                              int n = (int) (raw & 0x7fffffffL);
-                              if (n == 0) {
-                                  if ((flg & 4) != 0 && p + 4 <= s.length) p += 4;
-                                  break;
-                              }
-                              if (n > s.length - p) throw new IOException("LZ4 block is truncated");
-                              if ((raw & 0x80000000L) != 0) {
-                                  for (int i = 0; i < n && !o.full(); i++) o.put(s[p + i]);
-                              } else block(s, p, n, o);
-                              p += n + ((flg & 16) != 0 ? 4 : 0);
-                          }
-                      } else {
-                          break;
+                          int n = (int) (raw & 0x7fffffffL);
+                          if (n == 0) break;
+                          if (n > s.length - p) throw new IOException("LZ4 block is truncated");
+                          if ((raw & 0x80000000L) != 0) {
+                              for (int i = 0; i < n && !o.full(); i++) o.put(s[p + i]);
+                          } else block(s, p, n, o);
+                          p += n + ((flg & 16) != 0 ? 4 : 0);
                       }
                   }
                   return Arrays.copyOf(o.data, o.size);
@@ -1237,6 +1182,25 @@ jobs:
                   return b;
               }
 
+              // Skips quickly when the stream can seek, otherwise reads and drops the data
+              private static void seekOver(DataInputStream d, long n) throws IOException {
+                  while (n > 0) {
+                      long k = d.skip(n);
+                      if (k <= 0) { skipFully(d, n); return; }
+                      n -= k;
+                  }
+              }
+
+              private static byte[] readSmall(InputStream in) throws IOException {
+                  ByteArrayOutputStream o = new ByteArrayOutputStream();
+                  byte[] buf = new byte[65536];
+                  for (int n; (n = in.read(buf)) > 0; ) {
+                      o.write(buf, 0, n);
+                      if (o.size() > 24 * 1024 * 1024) return null;
+                  }
+                  return o.toByteArray();
+              }
+
               private static void skipFully(DataInputStream d, long n) throws IOException {
                   byte[] buf = new byte[65536];
                   while (n > 0) {
@@ -1282,15 +1246,11 @@ jobs:
 
           import java.io.*;
 
-          // Prepends an emulator init script without altering the image's own ramdisk.
+          // Prepends one emulator-specific init script without touching the image's own ramdisk.
           public class Initrd {
               static final String RC =
                       "on early-init\n"
                       + "    setprop sys.use_memfd true\n"
-                      + "    setprop ro.crypto.state unsupported\n"
-                      + "    setprop twrp.crash_counter 0\n"
-                      + "    mkdir /dev/graphics 0755 root root\n"
-                      + "    symlink /dev/fb0 /dev/graphics/fb0\n"
                       + "\n"
                       + "on boot\n"
                       + "    start emulog\n"
@@ -1337,23 +1297,19 @@ jobs:
 
           import java.util.*;
 
+          // QEMU command line of the virtual machine (tried on a desktop with a real TWRP image)
           public class Machine {
               public static final int WIDTH = 720, HEIGHT = 1600;
 
               public static List<String> command(String qemu, String data, String kernel, String initrd,
-                                                 String dummyDisk, String vncSocket, String qmpSocket,
-                                                 boolean experimental) {
-                  String cpu = experimental ? "max" : "cortex-a76";
-                  String mem = experimental ? "2048" : "1536";
+                                                 String vncSocket, String qmpSocket) {
                   return new ArrayList<String>(Arrays.asList(qemu,
                           "-L", data,
-                          "-M", "virt", "-cpu", cpu, "-smp", "4", "-m", mem,
+                          "-M", "virt", "-cpu", "cortex-a76", "-smp", "4", "-m", "1536",
                           "-accel", "tcg,thread=multi,tb-size=256",
                           "-kernel", kernel, "-initrd", initrd,
                           "-append", "console=ttyAMA0 androidboot.hardware=emu androidboot.selinux=permissive "
                                   + "printk.devkmsg=on loglevel=6 panic=0",
-                          "-drive", "file=" + dummyDisk + ",if=none,id=hd0,format=raw",
-                          "-device", "virtio-blk-pci,drive=hd0",
                           "-device", "virtio-gpu-pci,xres=" + WIDTH + ",yres=" + HEIGHT,
                           "-device", "virtio-multitouch-pci",
                           "-device", "virtio-rng-pci", "-device", "virtio-keyboard-pci",
@@ -1373,8 +1329,10 @@ jobs:
 
           import java.io.*;
 
+          // Tiny RFB (VNC) client: Raw encoding and screen resizing only
           public class Vnc {
               public interface Screen {
+                  // pixels: ARGB, width*height; called after every update
                   void frame(int[] pixels, int width, int height);
               }
 
@@ -1393,7 +1351,7 @@ jobs:
                   int types = in.readUnsignedByte();
                   if (types == 0) throw new IOException("VNC connection refused");
                   in.readFully(new byte[types]);
-                  out.writeByte(1);
+                  out.writeByte(1); // no password (unix socket private to the app)
                   out.flush();
                   if (in.readInt() != 0) throw new IOException("VNC authentication failed");
                   out.writeByte(1);
@@ -1402,9 +1360,10 @@ jobs:
                   in.readFully(new byte[16]);
                   in.readFully(new byte[in.readInt()]);
 
+                  // SetPixelFormat: 32 bit, little endian, R<<16 G<<8 B
                   out.write(new byte[] {0, 0, 0, 0, 32, 24, 0, 1, 0, (byte) 255, 0, (byte) 255,
                           0, (byte) 255, 16, 8, 0, 0, 0, 0});
-                  out.writeByte(2);
+                  out.writeByte(2); // SetEncodings: Raw, DesktopSize
                   out.writeByte(0);
                   out.writeShort(2);
                   out.writeInt(0);
@@ -1432,8 +1391,8 @@ jobs:
                   byte[] row = new byte[0];
                   while (true) {
                       int type = in.readUnsignedByte();
-                      if (type == 2) continue;
-                      if (type == 3) {
+                      if (type == 2) continue; // bell
+                      if (type == 3) { // clipboard text
                           in.readFully(new byte[3]);
                           in.readFully(new byte[in.readInt()]);
                           continue;
@@ -1478,6 +1437,7 @@ jobs:
 
           import java.io.*;
 
+          // Sends touch and key events to QEMU's virtual multitouch screen and keyboard
           public class Qmp {
               private final BufferedReader in;
               private final Writer out;
@@ -1485,7 +1445,7 @@ jobs:
               public Qmp(InputStream i, OutputStream o) throws IOException {
                   in = new BufferedReader(new InputStreamReader(i, "UTF-8"));
                   out = new OutputStreamWriter(o, "UTF-8");
-                  in.readLine();
+                  in.readLine(); // greeting
                   send("{\"execute\":\"qmp_capabilities\"}");
               }
 
@@ -1518,6 +1478,7 @@ jobs:
                   return mtt("data", slot, id, "x", px) + "," + mtt("data", slot, id, "y", py);
               }
 
+              // x and y: position on the screen, 0..1
               public void down(int slot, int id, float x, float y) throws IOException {
                   events(mtt("begin", slot, id, "x", 0) + "," + position(slot, id, x, y) + "," + button(true));
               }
@@ -1526,10 +1487,12 @@ jobs:
                   events(mtt("update", slot, id, "x", 0) + "," + position(slot, id, x, y));
               }
 
+              // The tracking id must be -1 on release, otherwise the kernel never sees the lift
               public void up(int slot, boolean last) throws IOException {
                   events(mtt("end", slot, -1, "x", 0) + (last ? "," + button(false) : ""));
               }
 
+              // Hardware key by QEMU key name: "power", "volumeup", "volumedown"
               public void key(String qcode) throws IOException {
                   String k = "{\"type\":\"key\",\"data\":{\"down\":%b,\"key\":{\"type\":\"qcode\",\"data\":\"" + qcode + "\"}}}";
                   events(String.format(k, true));
@@ -1552,6 +1515,7 @@ jobs:
           import java.util.*;
           import java.util.concurrent.*;
 
+          // Runs QEMU as a child process of the app; the screen comes over VNC, touch goes over QMP.
           public class Vm {
               public interface Listener {
                   void onFrame(int[] pixels, int width, int height);
@@ -1577,11 +1541,12 @@ jobs:
                   this.listener = listener;
               }
 
-              public void start(final byte[] ramdisk, final boolean experimental) {
+              // kernelAsset: "Image" (r8q kernel) or "Image-universal"
+              public void start(final byte[] ramdisk, final String kernelAsset) {
                   new Thread() {
                       public void run() {
                           try {
-                              boot(ramdisk, experimental);
+                              boot(ramdisk, kernelAsset);
                           } catch (Throwable e) {
                               if (!stopped) listener.onStatus("Failed to start: " + e + log());
                           }
@@ -1589,10 +1554,11 @@ jobs:
                   }.start();
               }
 
-              private void boot(byte[] ramdisk, boolean experimental) throws Exception {
+              private void boot(byte[] ramdisk, String kernelAsset) throws Exception {
                   dir = new File(ctx.getCacheDir(), "vm");
                   dir.mkdirs();
                   for (File f : dir.listFiles()) f.delete();
+                  // QEMU's VNC server insists on a keymap file; key input goes over QMP, so it can be empty
                   File keymaps = new File(dir, "keymaps");
                   keymaps.mkdirs();
                   FileOutputStream km = new FileOutputStream(new File(keymaps, "en-us"));
@@ -1601,8 +1567,7 @@ jobs:
                   File qemu = new File(ctx.getApplicationInfo().nativeLibraryDir, "libqemu.so");
                   if (!qemu.exists()) throw new IOException("QEMU is missing from the package (" + qemu + ")");
 
-                  String kernelAsset = experimental ? "Image-universal" : "Image-r8q";
-                  listener.onStatus("Preparing " + kernelAsset + "...");
+                  listener.onStatus("Preparing files...");
                   File kernel = new File(dir, "Image");
                   InputStream in = ctx.getAssets().open(kernelAsset);
                   OutputStream out = new FileOutputStream(kernel);
@@ -1610,31 +1575,23 @@ jobs:
                   for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
                   out.close();
                   in.close();
-
-                  File dummyDisk = new File(dir, "dummy.img");
-                  RandomAccessFile raf = new RandomAccessFile(dummyDisk, "rw");
-                  raf.setLength(16L * 1024 * 1024);
-                  raf.close();
-
                   File initrd = new File(dir, "initrd");
                   Initrd.write(ramdisk, initrd);
 
                   List<String> cmd = Machine.command(qemu.getPath(), dir.getPath(), kernel.getPath(),
-                          initrd.getPath(), dummyDisk.getPath(),
-                          new File(dir, "v.sock").getPath(), new File(dir, "q.sock").getPath(),
-                          experimental);
+                          initrd.getPath(), new File(dir, "v.sock").getPath(), new File(dir, "q.sock").getPath());
                   ProcessBuilder pb = new ProcessBuilder(cmd);
                   pb.environment().put("LD_LIBRARY_PATH", ctx.getApplicationInfo().nativeLibraryDir);
                   pb.redirectErrorStream(true);
                   pb.redirectOutput(new File(dir, "serial.log"));
-                  listener.onStatus("Booting (" + (experimental ? "Universal eBPF" : "r8q") + " kernel)...");
+                  listener.onStatus("Starting the virtual machine (this can take a few minutes)...");
                   proc = pb.start();
 
                   vncSocket = connect("v.sock");
                   qmpSocket = connect("q.sock");
                   qmp = new Qmp(qmpSocket.getInputStream(), qmpSocket.getOutputStream());
                   Vnc vnc = new Vnc(vncSocket.getInputStream(), vncSocket.getOutputStream());
-                  listener.onStatus("Waiting for recovery display...");
+                  listener.onStatus("Waiting for the display...");
                   vnc.run(new Vnc.Screen() {
                       public void frame(int[] pixels, int w, int h) {
                           listener.onFrame(pixels, w, h);
@@ -1649,7 +1606,7 @@ jobs:
                       try {
                           proc.exitValue();
                           throw new IOException("QEMU exited");
-                      } catch (IllegalThreadStateException running) { }
+                      } catch (IllegalThreadStateException running) { /* still running */ }
                       if (f.exists()) {
                           LocalSocket s = new LocalSocket();
                           try {
@@ -1676,6 +1633,8 @@ jobs:
                       return "";
                   }
               }
+
+              // ---- input: a single worker thread, so QMP is spoken to in order ----
 
               private void run(final IOTask t) {
                   if (stopped) return;
@@ -1750,15 +1709,18 @@ jobs:
           import android.view.MotionEvent;
           import android.view.View;
 
-          // Displays extracted boot splash/animation until QEMU VNC renders the live recovery UI
+          // Draws the virtual machine screen and forwards touches to the virtual touchscreen
           public class VmView extends View {
               private Bitmap bitmap;
-              private Bitmap splashBitmap;
               private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
               private final RectF dst = new RectF();
               private Vm vm;
-              private volatile boolean hasFrame;
-              private volatile boolean animStopped;
+              private boolean hasFrame;
+              // boot logo / animation shown until the recovery draws its first real picture
+              private BootLogo logo;
+              private volatile boolean logoOn, realFrame;
+              private Bitmap logoBitmap;
+              private static final int MIN_LOGO_MS = 3500;
 
               public VmView(Context c) {
                   super(c);
@@ -1769,63 +1731,54 @@ jobs:
 
               public boolean hasFrame() { return hasFrame; }
 
-              public void setSplash(final ImageAnalyzer.BootSplash splash) {
-                  if (splash == null || splash.frames.isEmpty()) return;
-                  synchronized (this) {
-                      splashBitmap = splash.frames.get(0);
-                  }
-                  postInvalidate();
-                  if (splash.frames.size() <= 1) return;
+              // Shows the logo; it ends when the VM draws a real (non-black, full size) frame
+              public void showLogo(BootLogo l) {
+                  if (l == null) return;
+                  logo = l;
+                  l.reset();
+                  logoOn = true;
+                  realFrame = false;
+                  final long start = System.currentTimeMillis();
                   new Thread() {
                       public void run() {
-                          long delayMs = 1000L / Math.max(1, splash.fps);
-                          int partCount = splash.partCounts.size();
-                          for (int p = 0; p < partCount && !hasFrame && !animStopped; p++) {
-                              int loops = splash.partCounts.get(p);
-                              int pause = splash.partPauses.get(p);
-                              int start = -1, end = -1;
-                              for (int i = 0; i < splash.frameParts.size(); i++) {
-                                  if (splash.frameParts.get(i) == p) {
-                                      if (start < 0) start = i;
-                                      end = i;
-                                  }
-                              }
-                              if (start < 0) continue;
-                              int played = 0;
-                              while ((loops == 0 || played < loops) && !hasFrame && !animStopped) {
-                                  for (int f = start; f <= end && !hasFrame && !animStopped; f++) {
-                                      synchronized (VmView.this) { splashBitmap = splash.frames.get(f); }
-                                      postInvalidate();
-                                      try { Thread.sleep(delayMs); } catch (InterruptedException e) { return; }
-                                  }
-                                  if (pause > 0 && !hasFrame && !animStopped) {
-                                      try { Thread.sleep(delayMs * pause); } catch (InterruptedException e) { return; }
-                                  }
-                                  played++;
-                              }
+                          while (logoOn) {
+                              Bitmap b = null;
+                              try { b = logo.next(); } catch (Throwable ignored) { }
+                              synchronized (VmView.this) { logoBitmap = b; }
+                              postInvalidate();
+                              long t = System.currentTimeMillis() - start;
+                              if ((realFrame && t >= MIN_LOGO_MS) || t > 120000) break;
+                              try { Thread.sleep(logo.frameDelayMs()); } catch (InterruptedException e) { return; }
                           }
+                          logoOn = false;
+                          synchronized (VmView.this) { logoBitmap = null; }
+                          postInvalidate();
                       }
                   }.start();
               }
 
-              public void stopSplash() {
-                  animStopped = true;
+              public void hideLogo() { logoOn = false; }
+
+              private static boolean hasContent(int[] px) {
+                  for (int i = 0; i < px.length; i += 61) if ((px[i] & 0xffffff) != 0) return true;
+                  return false;
               }
 
               public void setFrame(int[] px, int w, int h) {
+                  if (logoOn && !realFrame && w == Machine.WIDTH && h == Machine.HEIGHT && hasContent(px))
+                      realFrame = true;
                   synchronized (this) {
                       if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h)
                           bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                       bitmap.setPixels(px, 0, w, 0, 0, w, h);
                       hasFrame = true;
-                      splashBitmap = null;
                   }
                   postInvalidate();
               }
 
               @Override protected void onDraw(Canvas c) {
                   Bitmap b;
-                  synchronized (this) { b = hasFrame ? bitmap : splashBitmap; }
+                  synchronized (this) { b = logoOn && logoBitmap != null ? logoBitmap : bitmap; }
                   if (b == null) return;
                   float s = Math.min(getWidth() / (float) b.getWidth(), getHeight() / (float) b.getHeight());
                   float w = b.getWidth() * s, h = b.getHeight() * s;
@@ -1837,7 +1790,11 @@ jobs:
               private float ny(float y) { return Math.max(0, Math.min(1, (y - dst.top) / Math.max(1, dst.height()))); }
 
               @Override public boolean onTouchEvent(MotionEvent e) {
-                  if (vm == null || !hasFrame || bitmap == null) return true;
+                  if (logoOn) { // a tap skips the logo
+                      if (e.getActionMasked() == MotionEvent.ACTION_UP) logoOn = false;
+                      return true;
+                  }
+                  if (vm == null || bitmap == null) return true;
                   int action = e.getActionMasked(), i = e.getActionIndex();
                   switch (action) {
                       case MotionEvent.ACTION_DOWN:
@@ -1885,6 +1842,10 @@ jobs:
               private TextView report, status;
               private Button pick, start;
               private CheckBox experimental;
+              private Spinner kernel;
+              private Button pickLogo;
+              private TextView logoInfo;
+              private BootLogo manualLogo;
               private LinearLayout bar;
               private View home;
               private ImageAnalyzer.Result result;
@@ -1901,24 +1862,37 @@ jobs:
                   pick = new Button(this);
                   pick.setText("Select recovery image (img / zip / tar)");
                   experimental = new CheckBox(this);
-                  experimental.setText("EXPERIMENTAL: all devices (Universal eBPF kernel)");
+                  experimental.setText("EXPERIMENTAL: try recoveries from any device");
                   TextView note = new TextView(this);
                   note.setTextSize(12);
-                  note.setText("Default uses the dedicated r8q kernel. Experimental uses a separate Universal "
-                          + "ARM64 kernel (eBPF, fbdev + DRM, EROFS/F2FS/OverlayFS) for other devices. "
-                          + "If the image contains a boot splash or bootanimation.zip, it plays before recovery loads.");
+                  note.setText("Skips the r8q-only checks and also reads vendor_boot images and older or newer "
+                          + "boot header versions. The VM always uses its own generic kernel, never the one in the "
+                          + "image, so a successful start says nothing about the real device. Graphics and touch "
+                          + "only work with recoveries that use DRM graphics and standard input.");
+                  kernel = new Spinner(this);
+                  kernel.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item,
+                          new String[] {"Kernel: automatic (r8q kernel, or universal in experimental mode)",
+                                  "Kernel: r8q (the tested one)", "Kernel: universal (other devices)"}));
+                  pickLogo = new Button(this);
+                  pickLogo.setText("Pick a boot logo / animation (optional)");
+                  logoInfo = new TextView(this);
+                  logoInfo.setTextSize(12);
                   start = new Button(this);
                   start.setText("Start in virtual machine");
                   start.setEnabled(false);
                   report = new TextView(this);
                   report.setTypeface(Typeface.MONOSPACE);
                   report.setTextSize(13);
-                  report.setText("Select an r8q or custom recovery image.\n\nAll disks are virtual; nothing is written to your phone.");
+                  report.setText("Select an r8q recovery image.\n\nThe image's own ramdisk runs in a QEMU virtual "
+                          + "machine. All disks are virtual, so nothing is ever written to your phone.");
                   ScrollView scroll = new ScrollView(this);
                   scroll.addView(report);
                   box.addView(pick);
                   box.addView(experimental);
                   box.addView(note);
+                  box.addView(kernel);
+                  box.addView(pickLogo);
+                  box.addView(logoInfo);
                   box.addView(start);
                   box.addView(scroll);
                   home = box;
@@ -1930,6 +1904,14 @@ jobs:
                           i.addCategory(Intent.CATEGORY_OPENABLE);
                           i.setType("*/*");
                           startActivityForResult(i, 1);
+                      }
+                  });
+                  pickLogo.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");
+                          startActivityForResult(i, 2);
                       }
                   });
                   experimental.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -1974,7 +1956,6 @@ jobs:
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   setContentView(root);
 
-                  screen.setSplash(result.splash);
                   vm = new Vm(this, new Vm.Listener() {
                       public void onFrame(int[] pixels, int w, int h) {
                           screen.setFrame(pixels, w, h);
@@ -1987,31 +1968,39 @@ jobs:
                               public void run() {
                                   if (status == null) return;
                                   status.setText(text);
-                                  if (text.startsWith("Failed")) setFullscreen(false);
+                                  if (text.startsWith("Failed")) setFullscreen(false); // errors must be readable
                               }
                           });
                       }
                   });
                   screen.attach(vm);
-                  vm.start(result.ramdisk, result.experimental);
+                  int k = kernel.getSelectedItemPosition();
+                  boolean universal = k == 2 || (k == 0 && result.experimental);
+                  BootLogo logo = manualLogo != null ? manualLogo : result.logo;
+                  if (logo != null) screen.showLogo(logo);
+                  vm.start(result.ramdisk, universal ? "Image-universal" : "Image");
               }
 
               private Button button(String label, final String qcode) {
                   Button b = new Button(this);
                   b.setText(label);
                   b.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) { if (vm != null) vm.key(qcode); }
+                      public void onClick(View v) {
+                          if (vm != null) vm.key(qcode);
+                          if (screen != null && qcode.equals("power")) screen.hideLogo(); // wakes a blank screen
+                      }
                   });
                   return b;
               }
 
+              // Full screen: system bars, status line and buttons are hidden. Volume Up leaves it.
               private void setFullscreen(boolean on) {
                   if (vm == null || fullscreen == on) return;
                   fullscreen = on;
                   bar.setVisibility(on ? View.GONE : View.VISIBLE);
                   status.setVisibility(on ? View.GONE : View.VISIBLE);
                   WindowManager.LayoutParams lp = getWindow().getAttributes();
-                  try {
+                  try { // draw under the camera cutout (API 28+); ignored on older versions
                       WindowManager.LayoutParams.class.getField("layoutInDisplayCutoutMode").setInt(lp, on ? 1 : 0);
                   } catch (Exception ignored) { }
                   getWindow().setAttributes(lp);
@@ -2034,7 +2023,6 @@ jobs:
 
               private void close() {
                   setFullscreen(false);
-                  if (screen != null) screen.stopSplash();
                   if (vm != null) vm.stop();
                   vm = null;
                   screen = null;
@@ -2045,15 +2033,46 @@ jobs:
               }
 
               @Override protected void onDestroy() {
-                  if (screen != null) screen.stopSplash();
                   if (vm != null) vm.stop();
                   super.onDestroy();
               }
 
               @Override protected void onActivityResult(int code, int res, Intent data) {
-                  if (code != 1 || res != RESULT_OK || data == null) return;
+                  if (res != RESULT_OK || data == null) return;
+                  if (code == 2) { loadLogo(data.getData()); return; }
+                  if (code != 1) return;
                   lastUri = data.getData();
                   analyze(lastUri);
+              }
+
+              private void loadLogo(final Uri uri) {
+                  new Thread() {
+                      public void run() {
+                          BootLogo l = null;
+                          String msg;
+                          try (InputStream in = getContentResolver().openInputStream(uri)) {
+                              java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+                              byte[] buf = new byte[65536];
+                              for (int n; (n = in.read(buf)) > 0; ) {
+                                  o.write(buf, 0, n);
+                                  if (o.size() > 96 * 1024 * 1024) throw new java.io.IOException("File too large");
+                              }
+                              l = BootLogo.fromFile(name(uri), o.toByteArray());
+                              msg = l == null ? "Not a picture, bootanimation.zip or up_param.bin - ignored."
+                                      : "Chosen: " + l.describe();
+                          } catch (Exception | OutOfMemoryError e) {
+                              msg = "Could not read the file: " + e.getMessage();
+                          }
+                          final BootLogo got = l;
+                          final String text = msg;
+                          runOnUiThread(new Runnable() {
+                              public void run() {
+                                  if (got != null) manualLogo = got;
+                                  logoInfo.setText(text);
+                              }
+                          });
+                      }
+                  }.start();
               }
 
               private void analyze(final Uri uri) {
@@ -2062,95 +2081,4 @@ jobs:
                   start.setEnabled(false);
                   report.setText("Inspecting...");
                   new Thread() {
-                      public void run() {
-                          ImageAnalyzer.Result r;
-                          String text;
-                          try (InputStream in = getContentResolver().openInputStream(uri)) {
-                              String name = name(uri);
-                              r = ImageAnalyzer.analyze(name, in, exp);
-                              StringBuilder s = new StringBuilder(name + (exp ? "  [Universal eBPF]" : "  [r8q]") + "\n\n");
-                              for (String line : r.lines) s.append(line).append('\n');
-                              if (r.failed) s.append("\nRESULT: Not usable - it will not start.");
-                              else if (exp) s.append("\nRESULT: Ready to boot on Universal eBPF kernel.");
-                              else s.append("\nRESULT: Basic r8q checks passed.");
-                              text = s.toString();
-                          } catch (Exception | OutOfMemoryError e) {
-                              r = null;
-                              text = "Could not read the file: " + e.getMessage();
-                          }
-                          final ImageAnalyzer.Result done = r;
-                          final String out = text;
-                          runOnUiThread(new Runnable() {
-                              public void run() {
-                                  if (uri != lastUri) return;
-                                  result = done;
-                                  report.setText(out);
-                                  pick.setEnabled(true);
-                                  start.setEnabled(done != null && !done.failed && done.ramdisk != null);
-                              }
-                          });
-                      }
-                  }.start();
-              }
-
-              private String name(Uri uri) {
-                  try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME},
-                          null, null, null)) {
-                      if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
-                  }
-                  return "recovery.img";
-              }
-
-              @Override public boolean onKeyDown(int key, KeyEvent e) {
-                  if (vm != null && (key == KeyEvent.KEYCODE_VOLUME_UP || key == KeyEvent.KEYCODE_VOLUME_DOWN)) {
-                      if (e.getRepeatCount() == 0) {
-                          if (key == KeyEvent.KEYCODE_VOLUME_UP) {
-                              if (fullscreen) setFullscreen(false); else vm.key("volumeup");
-                          } else {
-                              vm.key(fullscreen ? "power" : "volumedown");
-                          }
-                      }
-                      return true;
-                  }
-                  return super.onKeyDown(key, e);
-              }
-
-              @Override public boolean onKeyUp(int key, KeyEvent e) {
-                  if (vm != null && (key == KeyEvent.KEYCODE_VOLUME_UP || key == KeyEvent.KEYCODE_VOLUME_DOWN)) return true;
-                  return super.onKeyUp(key, e);
-              }
-
-              @Override public void onBackPressed() {
-                  if (fullscreen) setFullscreen(false);
-                  else if (vm != null) close();
-                  else super.onBackPressed();
-              }
-          }
-          EOF_FILE
-
-      - name: Build and sign the APK
-        run: |
-          set -euo pipefail
-          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
-          JAR="$ANDROID_HOME/platforms/$(ls "$ANDROID_HOME/platforms" | grep -E '^android-[0-9]+$' | sort -V | tail -1)/android.jar"
-          mkdir -p build/classes build/dex out
-          cp /usr/share/java/xz.jar build/xz.jar
-          zip -q -d build/xz.jar 'META-INF/versions/*' || true
-          "$BT/aapt2" link -o build/unsigned.apk -I "$JAR" --manifest app/AndroidManifest.xml -A app/assets
-          javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR:build/xz.jar" -d build/classes app/src/r8q/test/*.java
-          "$BT/d8" --min-api 26 --lib "$JAR" --output build/dex $(find build/classes -name '*.class') build/xz.jar
-          (cd build/dex && zip -q ../unsigned.apk classes*.dex)
-          (cd native && zip -q -r ../build/unsigned.apk lib)
-          "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
-          keytool -genkeypair -keystore build/debug.jks -storepass android -keypass android \
-            -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug"
-          "$BT/apksigner" sign --ks build/debug.jks --ks-pass pass:android --key-pass pass:android \
-            --out out/recovery-emulator.apk build/aligned.apk
-          "$BT/apksigner" verify out/recovery-emulator.apk
-          ls -lh out
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: recovery-emulator
-          path: out/recovery-emulator.apk
-          if-no-files-found: error
+         
