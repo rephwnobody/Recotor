@@ -504,1584 +504,276 @@ jobs:
           </manifest>
           EOF_FILE
 
-      - name: Source - BootLogo
+      - name: Source - Java files (packed as base64 tar.gz)
         run: |
           mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/BootLogo.java <<'EOF_FILE'
-          package r8q.test;
-
-          import android.graphics.Bitmap;
-          import android.graphics.BitmapFactory;
-          import java.io.*;
-          import java.util.*;
-          import java.util.zip.*;
-
-          // A boot logo (single picture) or a boot animation (bootanimation.zip) that is shown
-          // before the recovery screen appears.
-          public class BootLogo {
-              public byte[] still;                 // png / jpg / bmp bytes, or null
-              public Map<String, byte[]> files;    // bootanimation.zip entries, or null
-              public String source = "";           // where it came from (for the report)
-
-              // animation description
-              private int fps = 30;
-              private final List<Part> parts = new ArrayList<Part>();
-              private static class Part { int count, pause; String path; List<String> frames = new ArrayList<String>(); }
-
-              public boolean isAnimation() { return files != null && !parts.isEmpty(); }
-
-              private static final int MAX_ENTRY = 24 * 1024 * 1024;
-
-              // ---- finding media -------------------------------------------------
-
-              // Looks at a file: bootanimation.zip, an up_param.bin (tar of pictures), or a plain picture
-              public static BootLogo fromFile(String name, byte[] data) {
-                  if (data == null || data.length < 16) return null;
-                  try {
-                      if (data[0] == 'P' && data[1] == 'K') {
-                          BootLogo b = animation(data);
-                          if (b != null) return b;
-                      }
-                      if (isPicture(data)) {
-                          BootLogo b = new BootLogo();
-                          b.still = data;
-                          b.source = name;
-                          return b;
-                      }
-                      if (data.length > 512 && "ustar".equals(new String(data, 257, 5, "US-ASCII"))) {
-                          BootLogo b = fromTar(data);
-                          if (b != null) b.source = name + " > " + b.source;
-                          return b;
-                      }
-                  } catch (Exception ignored) { }
-                  return null;
-              }
-
-              private static BootLogo fromTar(byte[] t) throws IOException {
-                  Map<String, byte[]> pics = new LinkedHashMap<String, byte[]>();
-                  int p = 0;
-                  while (p + 512 <= t.length && t[p] != 0) {
-                      String n = cstr(t, p, 100);
-                      long size = Long.parseLong(cstr(t, p + 124, 12).trim().isEmpty() ? "0" : cstr(t, p + 124, 12).trim(), 8);
-                      int start = p + 512;
-                      if (size < 0 || start + size > t.length) break;
-                      if (size > 0 && size < MAX_ENTRY && isPicName(n))
-                          pics.put(n, Arrays.copyOfRange(t, start, (int) (start + size)));
-                      p = (int) (start + (size + 511) / 512 * 512);
-                  }
-                  String best = null;
-                  for (String n : pics.keySet()) {
-                      String b = base(n);
-                      if (b.equals("logo.jpg") || b.equals("logo.png")) { best = n; break; }
-                      if (best == null && b.contains("logo") && !b.contains("warning")) best = n;
-                  }
-                  if (best == null) return null;
-                  BootLogo l = new BootLogo();
-                  l.still = pics.get(best);
-                  l.source = best;
-                  return l;
-              }
-
-              // From a ramdisk file list (name -> data): bootanimation.zip first, then a logo/splash picture
-              public static BootLogo fromRamdisk(Map<String, byte[]> found) {
-                  for (Map.Entry<String, byte[]> e : found.entrySet()) {
-                      if (base(e.getKey()).equals("bootanimation.zip")) {
-                          BootLogo b = fromFile(e.getKey(), e.getValue());
-                          if (b != null) { b.source = "ramdisk: " + e.getKey(); return b; }
-                      }
-                  }
-                  for (Map.Entry<String, byte[]> e : found.entrySet()) {
-                      if (isPicName(e.getKey()) && isLogoName(base(e.getKey()))) {
-                          BootLogo b = fromFile(e.getKey(), e.getValue());
-                          if (b != null) { b.source = "ramdisk: " + e.getKey(); return b; }
-                      }
-                  }
-                  return null;
-              }
-
-              // names worth keeping while the ramdisk is scanned
-              public static boolean wanted(String path) {
-                  String b = base(path);
-                  return b.equals("bootanimation.zip") || (isPicName(path) && isLogoName(b));
-              }
-
-              private static boolean isLogoName(String b) {
-                  return b.startsWith("logo") || b.startsWith("splash") || b.startsWith("bootlogo")
-                          || b.startsWith("boot_logo") || b.startsWith("bootimage");
-              }
-
-              // Samsung's up_param.bin, logo.bin and similar containers are worth a look in a tar
-              public static boolean isLogoContainer(String name) {
-                  String b = base(name);
-                  return b.equals("up_param.bin") || b.equals("logo.bin") || b.equals("bootanimation.zip")
-                          || (isPicName(b) && isLogoName(b));
-              }
-
-              private static boolean isPicName(String n) {
-                  String b = base(n);
-                  return b.endsWith(".png") || b.endsWith(".jpg") || b.endsWith(".jpeg") || b.endsWith(".bmp");
-              }
-
-              private static boolean isPicture(byte[] d) {
-                  if (d.length < 8) return false;
-                  if ((d[0] & 255) == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') return true;
-                  if ((d[0] & 255) == 0xff && (d[1] & 255) == 0xd8) return true;
-                  return d[0] == 'B' && d[1] == 'M';
-              }
-
-              private static String base(String n) {
-                  return n.substring(n.lastIndexOf('/') + 1).toLowerCase(Locale.US);
-              }
-
-              private static String cstr(byte[] b, int o, int max) {
-                  int n = 0;
-                  while (n < max && o + n < b.length && b[o + n] != 0) n++;
-                  try { return new String(b, o, n, "ISO-8859-1"); } catch (UnsupportedEncodingException e) { return ""; }
-              }
-
-              // ---- bootanimation.zip --------------------------------------------------
-
-              private static BootLogo animation(byte[] zip) throws IOException {
-                  Map<String, byte[]> files = new HashMap<String, byte[]>();
-                  ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(zip));
-                  long total = 0;
-                  for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                      if (e.isDirectory()) continue;
-                      ByteArrayOutputStream o = new ByteArrayOutputStream();
-                      byte[] buf = new byte[65536];
-                      for (int n; (n = z.read(buf)) > 0; ) {
-                          total += n;
-                          if (total > 96 * 1024 * 1024) return null; // would not fit in memory sensibly
-                          o.write(buf, 0, n);
-                      }
-                      files.put(e.getName(), o.toByteArray());
-                  }
-                  byte[] desc = files.get("desc.txt");
-                  if (desc == null) return null;
-                  BootLogo b = new BootLogo();
-                  b.files = files;
-                  String[] lines = new String(desc, "UTF-8").split("\\r?\\n");
-                  boolean header = true;
-                  for (String line : lines) {
-                      String[] t = line.trim().split("\\s+");
-                      if (t.length < 3) continue;
-                      if (header && t[0].matches("\\d+") && t[1].matches("\\d+") && t[2].matches("\\d+")) {
-                          b.fps = Math.max(1, Math.min(60, Integer.parseInt(t[2])));
-                          header = false;
-                      } else if (t.length >= 4 && (t[0].equals("p") || t[0].equals("c"))) {
-                          Part p = new Part();
-                          p.count = Integer.parseInt(t[1]);
-                          p.pause = Integer.parseInt(t[2]);
-                          p.path = t[3];
-                          String prefix = p.path + "/";
-                          for (String n : files.keySet())
-                              if (n.startsWith(prefix) && isPicName(n)) p.frames.add(n);
-                          Collections.sort(p.frames);
-                          if (!p.frames.isEmpty()) b.parts.add(p);
-                      }
-                  }
-                  if (b.parts.isEmpty()) return null;
-                  b.source = "bootanimation.zip";
-                  return b;
-              }
-
-              // ---- playing ---------------------------------------------------------
-
-              private Bitmap current;
-              private int partIndex, frameIndex, loopsDone, pauseFrames;
-
-              // Returns the picture to draw at the given time step (the caller steps at the animation speed)
-              public synchronized Bitmap next() {
-                  if (!isAnimation()) {
-                      if (current == null) current = decode(still);
-                      return current;
-                  }
-                  Part p = parts.get(partIndex);
-                  if (pauseFrames > 0) { pauseFrames--; return current; }
-                  if (frameIndex >= p.frames.size()) {
-                      frameIndex = 0;
-                      loopsDone++;
-                      if (p.count != 0 && loopsDone >= p.count) {
-                          pauseFrames = p.pause;
-                          loopsDone = 0;
-                          if (partIndex < parts.size() - 1) partIndex++;
-                          else { partIndex = parts.size() - 1; /* stay on the last part */ }
-                          return current;
-                      }
-                  }
-                  p = parts.get(partIndex);
-                  current = decode(files.get(p.frames.get(Math.min(frameIndex, p.frames.size() - 1))));
-                  frameIndex++;
-                  return current;
-              }
-
-              public synchronized void reset() {
-                  partIndex = 0;
-                  frameIndex = 0;
-                  loopsDone = 0;
-                  pauseFrames = 0;
-                  current = null;
-              }
-
-              public int frameDelayMs() { return isAnimation() ? 1000 / fps : 1000; }
-
-              private static Bitmap decode(byte[] data) {
-                  if (data == null) return null;
-                  BitmapFactory.Options o = new BitmapFactory.Options();
-                  o.inJustDecodeBounds = true;
-                  BitmapFactory.decodeByteArray(data, 0, data.length, o);
-                  int s = 1;
-                  while (o.outWidth / s > 2400 || o.outHeight / s > 2400) s *= 2;
-                  o = new BitmapFactory.Options();
-                  o.inSampleSize = s;
-                  return BitmapFactory.decodeByteArray(data, 0, data.length, o);
-              }
-
-              public String describe() {
-                  if (isAnimation()) return "boot animation (" + parts.size() + " parts, " + fps + " fps), " + source;
-                  return "boot logo, " + source;
-              }
-          }
+          base64 -d <<'EOF_FILE' | tar xz -C app/src/r8q/test
+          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
+          f+4/959v8fm/3jIaMgBAAQA=
           EOF_FILE
+          ls -l app/src/r8q/test
 
-      - name: Source - ImageAnalyzer
+
+      - name: Build and sign the APK
         run: |
-          mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/ImageAnalyzer.java <<'EOF_FILE'
-          package r8q.test;
-
-          import java.io.*;
-          import java.util.*;
-          import java.util.zip.*;
-          import org.tukaani.xz.LZMAInputStream;
-          import org.tukaani.xz.XZInputStream;
-
-          public class ImageAnalyzer {
-              public static final long PARTITION = 82694144L; // r8q recovery partition
-              private static final int MAX_IMAGE = 110 * 1024 * 1024;
-              private static final int MAX_RAMDISK = 220 * 1024 * 1024;
-
-              public static class Result {
-                  public String type = "Unknown";
-                  public String version = "";
-                  public final List<String> lines = new ArrayList<String>();
-                  public boolean experimental;
-                  public boolean failed = false;
-                  public byte[] ramdisk; // the part that runs in the emulator
-                  public BootLogo logo;  // boot logo / animation found next to the image or inside it
-                  void ok(String s) { lines.add("[OK]    " + s); }
-                  void warn(String s) { lines.add("[WARN]  " + s); }
-                  void fail(String s) { lines.add("[FAIL]  " + s); failed = true; }
-                  // Device-specific problem: a warning in experimental mode, otherwise a failure
-                  void problem(String s) { if (experimental) warn(s); else fail(s); }
-                  void info(String s) { lines.add("[INFO]  " + s); }
-              }
-
-              public static Result analyze(String name, InputStream in) throws IOException {
-                  return analyze(name, in, false);
-              }
-
-              public static Result analyze(String name, InputStream in, boolean experimental) throws IOException {
-                  Result r = new Result();
-                  r.experimental = experimental;
-                  byte[] img = extract(name.toLowerCase(Locale.US), new BufferedInputStream(in), r);
-                  if (img == null) { r.fail("No recovery image found in the file"); return r; }
-                  if (experimental) parseAny(img, r); else parse(img, r);
-                  if (r.logo != null) r.ok("Found a " + r.logo.describe() + " (shown before the recovery appears)");
-                  else r.info("No boot logo or animation found in this file (you can pick one yourself)");
-                  return r;
-              }
-
-              // Extracts the image from .img, .img.lz4, .zip or an Odin .tar/.tar.md5
-              private static byte[] extract(String name, InputStream in, Result r) throws IOException {
-                  if (name.endsWith(".lz4")) return lz4(readAll(in, MAX_IMAGE), MAX_IMAGE);
-                  if (name.endsWith(".zip")) {
-                      ZipInputStream z = new ZipInputStream(in);
-                      byte[] found = null;
-                      for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                          if (found == null && isRecovery(e.getName(), r.experimental)) {
-                              r.info("From zip: " + e.getName());
-                              found = extract(e.getName().toLowerCase(Locale.US), z, r);
-                          } else if (r.logo == null && BootLogo.isLogoContainer(e.getName())) {
-                              byte[] data = readSmall(z);
-                              if (data != null) r.logo = BootLogo.fromFile(e.getName(), data);
-                          }
-                          if (found != null && r.logo != null) break;
-                      }
-                      return found;
-                  }
-                  if (name.endsWith(".tar") || name.endsWith(".md5")) {
-                      DataInputStream d = new DataInputStream(in);
-                      byte[] h = new byte[512];
-                      byte[] found = null;
-                      long deadline = System.currentTimeMillis() + 40000; // Odin files can be several GB
-                      while (true) {
-                          try { d.readFully(h); } catch (EOFException e) { break; }
-                          if (h[0] == 0) break;
-                          String entry = cstr(h, 0, 100);
-                          long size = tarSize(h);
-                          long padded = (size + 511) / 512 * 512;
-                          if (found == null && isRecovery(entry, r.experimental)) {
-                              if (size > MAX_IMAGE) throw new IOException("Image too large");
-                              byte[] data = new byte[(int) size];
-                              d.readFully(data);
-                              skipFully(d, padded - size);
-                              r.info("From tar: " + entry);
-                              found = entry.endsWith(".lz4") ? lz4(data, MAX_IMAGE) : data;
-                          } else if (r.logo == null && size > 0 && size < 24 * 1024 * 1024
-                                  && BootLogo.isLogoContainer(entry)) {
-                              byte[] data = new byte[(int) size];
-                              d.readFully(data);
-                              skipFully(d, padded - size);
-                              r.logo = BootLogo.fromFile(entry, data);
-                          } else {
-                              seekOver(d, padded);
-                          }
-                          if (found != null && r.logo != null) break;
-                          if (found != null && System.currentTimeMillis() > deadline) {
-                              r.info("Stopped looking for a boot logo (the file is very large)");
-                              break;
-                          }
-                      }
-                      return found;
-                  }
-                  return readAll(in, MAX_IMAGE);
-              }
-
-              private static boolean isRecovery(String n, boolean any) {
-                  String b = n.substring(n.lastIndexOf('/') + 1).toLowerCase(Locale.US);
-                  if (any) {
-                      if (!(b.endsWith(".img") || b.endsWith(".img.lz4"))) return false;
-                      for (String k : new String[] {"recovery", "twrp", "orangefox", "ofox", "pbrp", "shrp",
-                              "vendor_boot"})
-                          if (b.contains(k)) return true;
-                      return false;
-                  }
-                  return b.startsWith("recovery") && (b.endsWith(".img") || b.endsWith(".img.lz4"));
-              }
-
-              private static long tarSize(byte[] h) {
-                  if ((h[124] & 0x80) != 0) { // GNU base-256
-                      long v = 0;
-                      for (int i = 125; i < 136; i++) v = (v << 8) | (h[i] & 255);
-                      return v;
-                  }
-                  String s = cstr(h, 124, 12).trim();
-                  return s.isEmpty() ? 0 : Long.parseLong(s, 8);
-              }
-
-              private static void parse(byte[] b, Result r) {
-                  if (b.length < 1660 || !"ANDROID!".equals(ascii(b, 0, 8))) {
-                      r.fail("Not an Android boot/recovery image (no ANDROID! signature)");
-                      return;
-                  }
-                  r.ok("ANDROID! signature");
-                  if (b.length <= PARTITION) r.ok("Size " + b.length + " <= " + PARTITION);
-                  else r.fail("Size " + b.length + " exceeds the recovery partition (" + PARTITION + ")");
-
-                  long ver = u32(b, 40);
-                  if (ver != 2) {
-                      r.fail("Boot header v" + ver + " (r8q recovery expects v2)");
-                      return;
-                  }
-                  r.ok("Boot header v2");
-                  long kSize = u32(b, 8), rdSize = u32(b, 16), second = u32(b, 24);
-                  long page = u32(b, 36), dtbo = u32(b, 1632), dtb = u32(b, 1648);
-                  if (page != 4096) { r.fail("Page size " + page + " (must be 4096)"); return; }
-                  r.ok("Page size 4096");
-                  String board = cstr(b, 48, 16);
-                  r.info("Board name: " + (board.isEmpty() ? "(empty)" : board));
-
-                  long kOff = page;
-                  long rdOff = kOff + align(kSize, page);
-                  long secOff = rdOff + align(rdSize, page);
-                  long dtboOff = secOff + align(second, page);
-                  long dtbOff = dtboOff + align(dtbo, page);
-                  if (kSize == 0 || dtbOff + dtb > b.length) {
-                      r.fail("Sections do not fit in the file: image is truncated or corrupt");
-                      return;
-                  }
-                  checkKernel(Arrays.copyOfRange(b, (int) kOff, (int) (kOff + kSize)), r);
-
-                  if (dtb == 0) r.fail("No DTB");
-                  else if (contains(b, (int) dtbOff, (int) (dtbOff + dtb), "qcom,kona"))
-                      r.ok("DTB is for Snapdragon 865 (kona)");
-                  else r.fail("No qcom,kona in DTB (different SoC; Exynos models are not supported)");
-
-                  if (dtbo > 0) r.ok("recovery_dtbo present");
-                  else r.warn("no recovery_dtbo");
-
-                  if (rdSize == 0) r.fail("No ramdisk");
-                  else {
-                      r.ramdisk = Arrays.copyOfRange(b, (int) rdOff, (int) (rdOff + rdSize));
-                      checkRamdisk(r.ramdisk, r);
-                  }
-
-                  if ("AVBf".equals(ascii(b, b.length - 64, 4))) r.info("AVB footer present");
-                  r.info("A custom recovery needs an unlocked bootloader");
-              }
-
-              // Experimental: accepts boot/recovery images of header v0-v4 and vendor_boot v3/v4
-              private static void parseAny(byte[] b, Result r) {
-                  String magic = b.length >= 8 ? ascii(b, 0, 8) : "";
-                  byte[] rd;
-                  if ("VNDRBOOT".equals(magic) && b.length > 2112) {
-                      long ver = u32(b, 8), page = u32(b, 12), size = u32(b, 24);
-                      long off = align(ver >= 4 ? 2128 : 2112, page);
-                      if (ver < 3 || ver > 4 || page < 2048 || page > 65536 || size == 0 || off + size > b.length) {
-                          r.fail("Unsupported or corrupt vendor_boot image");
-                          return;
-                      }
-                      r.ok("vendor_boot header v" + ver + " (the recovery lives in the vendor ramdisk)");
-                      rd = Arrays.copyOfRange(b, (int) off, (int) (off + size));
-                  } else if ("ANDROID!".equals(magic) && b.length > 1024) {
-                      r.ok("ANDROID! signature");
-                      long ver = u32(b, 40);
-                      long kSize = u32(b, 8), rdSize, page;
-                      if (ver >= 3 && ver <= 4) {
-                          rdSize = u32(b, 12);
-                          page = 4096;
-                      } else {
-                          ver = 0 <= ver && ver <= 2 ? ver : 0; // old images keep other data in this field
-                          rdSize = u32(b, 16);
-                          page = u32(b, 36);
-                      }
-                      if (page < 512 || page > 65536 || (page & (page - 1)) != 0) {
-                          r.fail("Unusual page size " + page + ": cannot read this image");
-                          return;
-                      }
-                      r.ok("Boot header v" + ver + ", page size " + page);
-                      if (ver < 3) {
-                          String board = cstr(b, 48, 16);
-                          r.info("Board name: " + (board.isEmpty() ? "(empty)" : board));
-                      }
-                      long off = page + align(kSize, page);
-                      if (kSize == 0 || rdSize == 0 || off + rdSize > b.length) {
-                          r.fail("No ramdisk, or the image is truncated/corrupt");
-                          return;
-                      }
-                      if (b.length > ImageAnalyzer.PARTITION)
-                          r.warn("Size " + b.length + " exceeds the r8q recovery partition; fine for other devices");
-                      rd = Arrays.copyOfRange(b, (int) off, (int) (off + rdSize));
-                  } else {
-                      r.fail("Not an Android boot/recovery/vendor_boot image");
-                      return;
-                  }
-                  if (rd.length > 520 && (rd[0] & 255) == 0x88 && rd[1] == 0x16 && (rd[2] & 255) == 0x88 && rd[3] == 0x58) {
-                      r.info("MediaTek ramdisk header skipped");
-                      rd = Arrays.copyOfRange(rd, 512, rd.length);
-                  }
-                  r.ramdisk = rd;
-                  checkRamdisk(rd, r);
-                  r.warn("Experimental mode: the VM uses its own generic kernel, not the one in this image");
-                  r.info("Graphics and touch only work if the recovery uses DRM and standard input");
-              }
-
-              private static void checkKernel(byte[] k, Result r) {
-                  try {
-                      if (k.length > 20 && "UNCOMPRESSED_IMG".equals(ascii(k, 0, 16)))
-                          k = Arrays.copyOfRange(k, 20, k.length);
-                      else if ((k[0] & 255) == 0x1f && (k[1] & 255) == 0x8b)
-                          k = head(new GZIPInputStream(new ByteArrayInputStream(k)), 64);
-                      else if (isLz4(k)) k = lz4(k, 64);
-                      if (k.length >= 60 && "ARMd".equals(ascii(k, 56, 4))) r.ok("Kernel is ARM64");
-                      else r.warn("Unrecognized kernel format; ARM64 not verified");
-                  } catch (Exception e) {
-                      r.warn("Could not unpack kernel: " + e.getMessage());
-                  }
-              }
-
-              private static void checkRamdisk(byte[] rd, Result r) {
-                  Map<String, String> props = new HashMap<String, String>();
-                  boolean twres = false, fox = false, recovery = false;
-                  Map<String, byte[]> logos = new LinkedHashMap<String, byte[]>();
-                  String arch = null;
-                  try {
-                      InputStream in;
-                      if ((rd[0] & 255) == 0x1f && (rd[1] & 255) == 0x8b)
-                          in = new GZIPInputStream(new ByteArrayInputStream(rd));
-                      else if ((rd[0] & 255) == 0xfd && rd[1] == '7')
-                          in = new XZInputStream(new ByteArrayInputStream(rd), 262144);
-                      else if (rd[0] == 0x5d && rd[1] == 0)
-                          in = new LZMAInputStream(new ByteArrayInputStream(rd), 262144);
-                      else if (isLz4(rd))
-                          in = new ByteArrayInputStream(lz4(rd, MAX_RAMDISK));
-                      else if (rd.length > 6 && "070701".equals(ascii(rd, 0, 6)))
-                          in = new ByteArrayInputStream(rd);
-                      else { r.warn("Unsupported ramdisk compression"); return; }
-
-                      DataInputStream d = new DataInputStream(new BufferedInputStream(in));
-                      byte[] h = new byte[110];
-                      long total = 0;
-                      int files = 0;
-                      while (true) {
-                          int first = d.read();
-                          if (first < 0) break;
-                          if (first == 0) continue; // padding between concatenated archives
-                          h[0] = (byte) first;
-                          d.readFully(h, 1, 109);
-                          if (!"070701".equals(ascii(h, 0, 6))) break;
-                          int size = hex(h, 54), nameLen = hex(h, 94);
-                          if (size < 0 || nameLen < 1 || nameLen > 4096) break;
-                          total += size;
-                          if (total > MAX_RAMDISK) break;
-                          byte[] n = new byte[nameLen];
-                          d.readFully(n);
-                          skipFully(d, pad(110 + nameLen));
-                          String name = cstr(n, 0, nameLen);
-                          if (name.startsWith("./")) name = name.substring(2);
-                          if (name.startsWith("/")) name = name.substring(1);
-                          String low = name.toLowerCase(Locale.US);
-                          if (low.startsWith("twres/")) twres = true;
-                          if (low.startsWith("ffiles/") || low.contains("orangefox")
-                                  || low.endsWith("/foxstart.sh")) fox = true;
-                          if (low.endsWith("bin/recovery")) recovery = true;
-                          boolean isProp = (low.endsWith("prop.default") || low.endsWith("default.prop")
-                                  || low.endsWith("build.prop")) && size < 1024 * 1024;
-                          if (isProp) {
-                              byte[] data = new byte[size];
-                              d.readFully(data);
-                              for (String line : new String(data, "UTF-8").split("\n")) {
-                                  int eq = line.indexOf('=');
-                                  if (eq > 0 && !line.startsWith("#"))
-                                      props.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
-                              }
-                          } else if (size > 0 && size < 24 * 1024 * 1024 && BootLogo.wanted(name)) {
-                              byte[] data = new byte[size];
-                              d.readFully(data);
-                              logos.put(name, data);
-                          } else if (size >= 20 && (name.equals("init") || low.endsWith("bin/recovery")
-                                  || low.endsWith("bin/init"))) {
-                              byte[] head = new byte[20];
-                              d.readFully(head);
-                              if (head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' && arch == null) {
-                                  int m = (head[18] & 255) | (head[19] & 255) << 8;
-                                  arch = m == 183 ? "ARM64" : m == 40 ? "ARM 32-bit" : m == 62 ? "x86-64"
-                                          : m == 3 ? "x86" : "machine " + m;
-                              }
-                              skipFully(d, size - 20);
-                          } else {
-                              skipFully(d, size);
-                          }
-                          skipFully(d, pad(size));
-                          if (!"TRAILER!!!".equals(name)) files++;
-                      }
-                      if (files == 0) { r.warn("No files could be read from the ramdisk"); return; }
-                      r.ok("Ramdisk unpacked (" + files + " files)");
-                      if (r.logo == null) r.logo = BootLogo.fromRamdisk(logos);
-                  } catch (Exception e) {
-                      r.warn("Ramdisk not fully readable: " + e.getMessage());
-                  }
-
-                  if (fox) r.type = "OrangeFox";
-                  else if (twres) r.type = "TWRP";
-                  else if (recovery) r.type = "Stock Recovery";
-                  r.info("Recovery type (guess): " + r.type);
-                  if (arch != null) {
-                      r.info("Recovery programs are built for: " + arch);
-                      if (arch.startsWith("x86")) r.fail("x86 recoveries cannot run in this ARM virtual machine");
-                      else if (arch.equals("ARM 32-bit")) r.info("32-bit ARM userspace runs through the kernel's compat mode");
-                  }
-                  String v = props.get("ro.twrp.version");
-                  if (v != null) { r.version = v; r.info("Version: " + v); }
-
-                  String devices = "";
-                  for (String key : new String[] {"ro.product.device", "ro.product.vendor.device",
-                          "ro.product.system.device", "ro.build.product"}) {
-                      if (props.containsKey(key)) devices += props.get(key) + " ";
-                  }
-                  devices = devices.trim();
-                  if (devices.isEmpty()) r.warn("Ramdisk does not state a device code");
-                  else if (devices.toLowerCase(Locale.US).contains("r8q")) r.ok("Device code r8q");
-                  else r.problem("Image is for another device: " + devices);
-              }
-
-              private static boolean isLz4(byte[] b) {
-                  if (b.length < 8) return false;
-                  long m = u32(b, 0);
-                  return m == 0x184C2102L || m == 0x184D2204L;
-              }
-
-              // LZ4 legacy and frame formats; stops at the limit
-              static byte[] lz4(byte[] s, int limit) throws IOException {
-                  if (!isLz4(s)) throw new IOException("Not LZ4 data");
-                  Out o = new Out(limit);
-                  int p = 4;
-                  if (u32(s, 0) == 0x184C2102L) {
-                      while (p + 4 <= s.length && !o.full()) {
-                          long n = u32(s, p);
-                          p += 4;
-                          if (n == 0x184C2102L) continue;
-                          if (n == 0 || n > s.length - p) break;
-                          block(s, p, (int) n, o);
-                          p += (int) n;
-                      }
-                  } else {
-                      int flg = s[p] & 255;
-                      p += 2 + ((flg & 8) != 0 ? 8 : 0) + ((flg & 1) != 0 ? 4 : 0) + 1;
-                      while (p + 4 <= s.length && !o.full()) {
-                          long raw = u32(s, p);
-                          p += 4;
-                          int n = (int) (raw & 0x7fffffffL);
-                          if (n == 0) break;
-                          if (n > s.length - p) throw new IOException("LZ4 block is truncated");
-                          if ((raw & 0x80000000L) != 0) {
-                              for (int i = 0; i < n && !o.full(); i++) o.put(s[p + i]);
-                          } else block(s, p, n, o);
-                          p += n + ((flg & 16) != 0 ? 4 : 0);
-                      }
-                  }
-                  return Arrays.copyOf(o.data, o.size);
-              }
-
-              private static void block(byte[] s, int p, int len, Out o) throws IOException {
-                  int end = p + len;
-                  while (p < end && !o.full()) {
-                      int token = s[p++] & 255;
-                      int lit = token >>> 4;
-                      if (lit == 15) { int x; do { x = s[p++] & 255; lit += x; } while (x == 255); }
-                      for (int i = 0; i < lit && !o.full(); i++) o.put(s[p + i]);
-                      p += lit;
-                      if (p >= end || o.full()) return;
-                      int off = (s[p] & 255) | ((s[p + 1] & 255) << 8);
-                      p += 2;
-                      int match = token & 15;
-                      if (match == 15) { int x; do { x = s[p++] & 255; match += x; } while (x == 255); }
-                      match += 4;
-                      if (off == 0 || off > o.size) throw new IOException("Corrupt LZ4 data");
-                      for (int i = 0; i < match && !o.full(); i++) o.put(o.data[o.size - off]);
-                  }
-              }
-
-              private static class Out {
-                  byte[] data = new byte[65536];
-                  int size;
-                  final int limit;
-                  Out(int limit) { this.limit = limit; }
-                  boolean full() { return size >= limit; }
-                  void put(byte b) {
-                      if (size == data.length)
-                          data = Arrays.copyOf(data, (int) Math.min(limit, data.length * 2L));
-                      data[size++] = b;
-                  }
-              }
-
-              private static byte[] readAll(InputStream in, int max) throws IOException {
-                  ByteArrayOutputStream o = new ByteArrayOutputStream();
-                  byte[] buf = new byte[65536];
-                  for (int n; (n = in.read(buf)) > 0; ) {
-                      if (o.size() + n > max) throw new IOException("File too large");
-                      o.write(buf, 0, n);
-                  }
-                  return o.toByteArray();
-              }
-
-              private static byte[] head(InputStream in, int n) throws IOException {
-                  byte[] b = new byte[n];
-                  new DataInputStream(in).readFully(b);
-                  return b;
-              }
-
-              // Skips quickly when the stream can seek, otherwise reads and drops the data
-              private static void seekOver(DataInputStream d, long n) throws IOException {
-                  while (n > 0) {
-                      long k = d.skip(n);
-                      if (k <= 0) { skipFully(d, n); return; }
-                      n -= k;
-                  }
-              }
-
-              private static byte[] readSmall(InputStream in) throws IOException {
-                  ByteArrayOutputStream o = new ByteArrayOutputStream();
-                  byte[] buf = new byte[65536];
-                  for (int n; (n = in.read(buf)) > 0; ) {
-                      o.write(buf, 0, n);
-                      if (o.size() > 24 * 1024 * 1024) return null;
-                  }
-                  return o.toByteArray();
-              }
-
-              private static void skipFully(DataInputStream d, long n) throws IOException {
-                  byte[] buf = new byte[65536];
-                  while (n > 0) {
-                      int c = d.read(buf, 0, (int) Math.min(n, buf.length));
-                      if (c < 0) throw new EOFException("File ended early");
-                      n -= c;
-                  }
-              }
-
-              private static boolean contains(byte[] b, int from, int to, String s) {
-                  outer:
-                  for (int i = from; i + s.length() <= to; i++) {
-                      for (int j = 0; j < s.length(); j++) if (b[i + j] != s.charAt(j)) continue outer;
-                      return true;
-                  }
-                  return false;
-              }
-
-              private static long align(long n, long page) { return (n + page - 1) / page * page; }
-              private static int pad(int n) { return (4 - (n & 3)) & 3; }
-              private static int hex(byte[] b, int o) { return (int) Long.parseLong(ascii(b, o, 8), 16); }
-              private static long u32(byte[] b, int o) {
-                  return (b[o] & 255L) | (b[o + 1] & 255L) << 8 | (b[o + 2] & 255L) << 16 | (b[o + 3] & 255L) << 24;
-              }
-              private static String ascii(byte[] b, int o, int n) {
-                  char[] c = new char[n];
-                  for (int i = 0; i < n; i++) c[i] = (char) (b[o + i] & 255);
-                  return new String(c);
-              }
-              private static String cstr(byte[] b, int o, int max) {
-                  int n = 0;
-                  while (n < max && b[o + n] != 0) n++;
-                  return ascii(b, o, n);
-              }
-          }
-          EOF_FILE
-
-      - name: Source - Initrd
-        run: |
-          mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/Initrd.java <<'EOF_FILE'
-          package r8q.test;
-
-          import java.io.*;
-
-          // Prepends one emulator-specific init script without touching the image's own ramdisk.
-          public class Initrd {
-              static final String RC =
-                      "on early-init\n"
-                      + "    setprop sys.use_memfd true\n"
-                      + "\n"
-                      + "on boot\n"
-                      + "    start emulog\n"
-                      + "\n"
-                      + "service emulog /system/bin/sh -c \"sleep 8; tail -f /tmp/recovery.log\"\n"
-                      + "    console ttyAMA0\n"
-                      + "    user root\n"
-                      + "    group root\n"
-                      + "    seclabel u:r:recovery:s0\n"
-                      + "    oneshot\n";
-
-              public static void write(byte[] ramdisk, File out) throws IOException {
-                  ByteArrayOutputStream cpio = new ByteArrayOutputStream();
-                  entry(cpio, "init.recovery.emu.rc", 0100750, RC.getBytes("US-ASCII"));
-                  entry(cpio, "TRAILER!!!", 0, new byte[0]);
-                  while (cpio.size() % 512 != 0) cpio.write(0);
-                  try (OutputStream o = new FileOutputStream(out)) {
-                      cpio.writeTo(o);
-                      o.write(ramdisk);
-                  }
-              }
-
-              private static void entry(ByteArrayOutputStream o, String name, int mode, byte[] data)
-                      throws IOException {
-                  int[] f = {name.equals("TRAILER!!!") ? 0 : 1, mode, 0, 0, 1, 0, data.length,
-                          0, 0, 0, 0, name.length() + 1, 0};
-                  StringBuilder h = new StringBuilder("070701");
-                  for (int v : f) h.append(String.format("%08x", v));
-                  o.write(h.toString().getBytes("US-ASCII"));
-                  o.write(name.getBytes("US-ASCII"));
-                  o.write(0);
-                  while (o.size() % 4 != 0) o.write(0);
-                  o.write(data);
-                  while (o.size() % 4 != 0) o.write(0);
-              }
-          }
-          EOF_FILE
-
-      - name: Source - Machine
-        run: |
-          mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/Machine.java <<'EOF_FILE'
-          package r8q.test;
-
-          import java.util.*;
-
-          // QEMU command line of the virtual machine (tried on a desktop with a real TWRP image)
-          public class Machine {
-              public static final int WIDTH = 720, HEIGHT = 1600;
-
-              public static List<String> command(String qemu, String data, String kernel, String initrd,
-                                                 String vncSocket, String qmpSocket) {
-                  return new ArrayList<String>(Arrays.asList(qemu,
-                          "-L", data,
-                          "-M", "virt", "-cpu", "cortex-a76", "-smp", "4", "-m", "1536",
-                          "-accel", "tcg,thread=multi,tb-size=256",
-                          "-kernel", kernel, "-initrd", initrd,
-                          "-append", "console=ttyAMA0 androidboot.hardware=emu androidboot.selinux=permissive "
-                                  + "printk.devkmsg=on loglevel=6 panic=0",
-                          "-device", "virtio-gpu-pci,xres=" + WIDTH + ",yres=" + HEIGHT,
-                          "-device", "virtio-multitouch-pci",
-                          "-device", "virtio-rng-pci", "-device", "virtio-keyboard-pci",
-                          "-nic", "none", "-no-reboot", "-display", "none", "-monitor", "none",
-                          "-serial", "stdio",
-                          "-vnc", "unix:" + vncSocket,
-                          "-qmp", "unix:" + qmpSocket + ",server=on,wait=off"));
-              }
-          }
-          EOF_FILE
-
-      - name: Source - Vnc
-        run: |
-          mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/Vnc.java <<'EOF_FILE'
-          package r8q.test;
-
-          import java.io.*;
-
-          // Tiny RFB (VNC) client: Raw encoding and screen resizing only
-          public class Vnc {
-              public interface Screen {
-                  // pixels: ARGB, width*height; called after every update
-                  void frame(int[] pixels, int width, int height);
-              }
-
-              private final DataInputStream in;
-              private final DataOutputStream out;
-              private int width, height;
-              private int[] pixels;
-
-              public Vnc(InputStream i, OutputStream o) throws IOException {
-                  in = new DataInputStream(new BufferedInputStream(i, 1 << 16));
-                  out = new DataOutputStream(o);
-                  byte[] version = new byte[12];
-                  in.readFully(version);
-                  out.writeBytes("RFB 003.008\n");
-                  out.flush();
-                  int types = in.readUnsignedByte();
-                  if (types == 0) throw new IOException("VNC connection refused");
-                  in.readFully(new byte[types]);
-                  out.writeByte(1); // no password (unix socket private to the app)
-                  out.flush();
-                  if (in.readInt() != 0) throw new IOException("VNC authentication failed");
-                  out.writeByte(1);
-                  out.flush();
-                  resize(in.readUnsignedShort(), in.readUnsignedShort());
-                  in.readFully(new byte[16]);
-                  in.readFully(new byte[in.readInt()]);
-
-                  // SetPixelFormat: 32 bit, little endian, R<<16 G<<8 B
-                  out.write(new byte[] {0, 0, 0, 0, 32, 24, 0, 1, 0, (byte) 255, 0, (byte) 255,
-                          0, (byte) 255, 16, 8, 0, 0, 0, 0});
-                  out.writeByte(2); // SetEncodings: Raw, DesktopSize
-                  out.writeByte(0);
-                  out.writeShort(2);
-                  out.writeInt(0);
-                  out.writeInt(-223);
-                  request(false);
-              }
-
-              private void resize(int w, int h) {
-                  width = w;
-                  height = h;
-                  pixels = new int[w * h];
-              }
-
-              private void request(boolean incremental) throws IOException {
-                  out.writeByte(3);
-                  out.writeByte(incremental ? 1 : 0);
-                  out.writeShort(0);
-                  out.writeShort(0);
-                  out.writeShort(width);
-                  out.writeShort(height);
-                  out.flush();
-              }
-
-              public void run(Screen screen) throws IOException {
-                  byte[] row = new byte[0];
-                  while (true) {
-                      int type = in.readUnsignedByte();
-                      if (type == 2) continue; // bell
-                      if (type == 3) { // clipboard text
-                          in.readFully(new byte[3]);
-                          in.readFully(new byte[in.readInt()]);
-                          continue;
-                      }
-                      if (type != 0) throw new IOException("Unknown VNC message " + type);
-                      in.readUnsignedByte();
-                      int count = in.readUnsignedShort();
-                      boolean resized = false;
-                      for (int n = 0; n < count; n++) {
-                          int x = in.readUnsignedShort(), y = in.readUnsignedShort();
-                          int w = in.readUnsignedShort(), h = in.readUnsignedShort();
-                          int encoding = in.readInt();
-                          if (encoding == -223) {
-                              resize(w, h);
-                              resized = true;
-                              continue;
-                          }
-                          if (encoding != 0 || x + w > width || y + h > height)
-                              throw new IOException("Unsupported VNC data");
-                          if (row.length < w * 4) row = new byte[w * 4];
-                          for (int j = 0; j < h; j++) {
-                              in.readFully(row, 0, w * 4);
-                              int at = (y + j) * width + x;
-                              for (int i = 0, k = 0; i < w; i++, k += 4)
-                                  pixels[at + i] = 0xff000000 | (row[k + 2] & 255) << 16
-                                          | (row[k + 1] & 255) << 8 | (row[k] & 255);
-                          }
-                      }
-                      if (!resized) screen.frame(pixels, width, height);
-                      try { Thread.sleep(30); } catch (InterruptedException e) { return; }
-                      request(!resized);
-                  }
-              }
-          }
-          EOF_FILE
-
-      - name: Source - Qmp
-        run: |
-          mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/Qmp.java <<'EOF_FILE'
-          package r8q.test;
-
-          import java.io.*;
-
-          // Sends touch and key events to QEMU's virtual multitouch screen and keyboard
-          public class Qmp {
-              private final BufferedReader in;
-              private final Writer out;
-
-              public Qmp(InputStream i, OutputStream o) throws IOException {
-                  in = new BufferedReader(new InputStreamReader(i, "UTF-8"));
-                  out = new OutputStreamWriter(o, "UTF-8");
-                  in.readLine(); // greeting
-                  send("{\"execute\":\"qmp_capabilities\"}");
-              }
-
-              private void send(String json) throws IOException {
-                  out.write(json + "\n");
-                  out.flush();
-                  for (String line; (line = in.readLine()) != null; ) {
-                      if (line.startsWith("{\"return\"")) return;
-                      if (line.startsWith("{\"error\"")) throw new IOException(line);
-                  }
-                  throw new EOFException("QEMU exited");
-              }
-
-              private static String mtt(String type, int slot, int id, String axis, int value) {
-                  return "{\"type\":\"mtt\",\"data\":{\"type\":\"" + type + "\",\"slot\":" + slot
-                          + ",\"tracking-id\":" + id + ",\"axis\":\"" + axis + "\",\"value\":" + value + "}}";
-              }
-
-              private static String button(boolean down) {
-                  return "{\"type\":\"btn\",\"data\":{\"button\":\"touch\",\"down\":" + down + "}}";
-              }
-
-              private void events(String list) throws IOException {
-                  send("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + list + "]}}");
-              }
-
-              private static String position(int slot, int id, float x, float y) {
-                  int px = Math.max(0, Math.min(32767, (int) (x * 32767)));
-                  int py = Math.max(0, Math.min(32767, (int) (y * 32767)));
-                  return mtt("data", slot, id, "x", px) + "," + mtt("data", slot, id, "y", py);
-              }
-
-              // x and y: position on the screen, 0..1
-              public void down(int slot, int id, float x, float y) throws IOException {
-                  events(mtt("begin", slot, id, "x", 0) + "," + position(slot, id, x, y) + "," + button(true));
-              }
-
-              public void move(int slot, int id, float x, float y) throws IOException {
-                  events(mtt("update", slot, id, "x", 0) + "," + position(slot, id, x, y));
-              }
-
-              // The tracking id must be -1 on release, otherwise the kernel never sees the lift
-              public void up(int slot, boolean last) throws IOException {
-                  events(mtt("end", slot, -1, "x", 0) + (last ? "," + button(false) : ""));
-              }
-
-              // Hardware key by QEMU key name: "power", "volumeup", "volumedown"
-              public void key(String qcode) throws IOException {
-                  String k = "{\"type\":\"key\",\"data\":{\"down\":%b,\"key\":{\"type\":\"qcode\",\"data\":\"" + qcode + "\"}}}";
-                  events(String.format(k, true));
-                  try { Thread.sleep(200); } catch (InterruptedException e) { return; }
-                  events(String.format(k, false));
-              }
-          }
-          EOF_FILE
-
-      - name: Source - Vm
-        run: |
-          mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/Vm.java <<'EOF_FILE'
-          package r8q.test;
-
-          import android.content.Context;
-          import android.net.LocalSocket;
-          import android.net.LocalSocketAddress;
-          import java.io.*;
-          import java.util.*;
-          import java.util.concurrent.*;
-
-          // Runs QEMU as a child process of the app; the screen comes over VNC, touch goes over QMP.
-          public class Vm {
-              public interface Listener {
-                  void onFrame(int[] pixels, int width, int height);
-                  void onStatus(String text);
-              }
-
-              private final Context ctx;
-              private final Listener listener;
-              private final ExecutorService io = Executors.newSingleThreadExecutor();
-              private volatile Process proc;
-              private volatile LocalSocket vncSocket, qmpSocket;
-              private volatile Qmp qmp;
-              private volatile boolean stopped;
-              private final float[][] pos = new float[10][2];
-              private final boolean[] dirty = new boolean[10];
-              private final int[] tracking = new int[10];
-              private int nextId = 1;
-              private boolean flushQueued;
-              private File dir;
-
-              public Vm(Context ctx, Listener listener) {
-                  this.ctx = ctx.getApplicationContext();
-                  this.listener = listener;
-              }
-
-              // kernelAsset: "Image" (r8q kernel) or "Image-universal"
-              public void start(final byte[] ramdisk, final String kernelAsset) {
-                  new Thread() {
-                      public void run() {
-                          try {
-                              boot(ramdisk, kernelAsset);
-                          } catch (Throwable e) {
-                              if (!stopped) listener.onStatus("Failed to start: " + e + log());
-                          }
-                      }
-                  }.start();
-              }
-
-              private void boot(byte[] ramdisk, String kernelAsset) throws Exception {
-                  dir = new File(ctx.getCacheDir(), "vm");
-                  dir.mkdirs();
-                  for (File f : dir.listFiles()) f.delete();
-                  // QEMU's VNC server insists on a keymap file; key input goes over QMP, so it can be empty
-                  File keymaps = new File(dir, "keymaps");
-                  keymaps.mkdirs();
-                  FileOutputStream km = new FileOutputStream(new File(keymaps, "en-us"));
-                  km.write("# empty keymap\n".getBytes("US-ASCII"));
-                  km.close();
-                  File qemu = new File(ctx.getApplicationInfo().nativeLibraryDir, "libqemu.so");
-                  if (!qemu.exists()) throw new IOException("QEMU is missing from the package (" + qemu + ")");
-
-                  listener.onStatus("Preparing files...");
-                  File kernel = new File(dir, "Image");
-                  InputStream in = ctx.getAssets().open(kernelAsset);
-                  OutputStream out = new FileOutputStream(kernel);
-                  byte[] buf = new byte[65536];
-                  for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
-                  out.close();
-                  in.close();
-                  File initrd = new File(dir, "initrd");
-                  Initrd.write(ramdisk, initrd);
-
-                  List<String> cmd = Machine.command(qemu.getPath(), dir.getPath(), kernel.getPath(),
-                          initrd.getPath(), new File(dir, "v.sock").getPath(), new File(dir, "q.sock").getPath());
-                  ProcessBuilder pb = new ProcessBuilder(cmd);
-                  pb.environment().put("LD_LIBRARY_PATH", ctx.getApplicationInfo().nativeLibraryDir);
-                  pb.redirectErrorStream(true);
-                  pb.redirectOutput(new File(dir, "serial.log"));
-                  listener.onStatus("Starting the virtual machine (this can take a few minutes)...");
-                  proc = pb.start();
-
-                  vncSocket = connect("v.sock");
-                  qmpSocket = connect("q.sock");
-                  qmp = new Qmp(qmpSocket.getInputStream(), qmpSocket.getOutputStream());
-                  Vnc vnc = new Vnc(vncSocket.getInputStream(), vncSocket.getOutputStream());
-                  listener.onStatus("Waiting for the display...");
-                  vnc.run(new Vnc.Screen() {
-                      public void frame(int[] pixels, int w, int h) {
-                          listener.onFrame(pixels, w, h);
-                      }
-                  });
-              }
-
-              private LocalSocket connect(String name) throws Exception {
-                  File f = new File(dir, name);
-                  for (int i = 0; i < 300; i++) {
-                      if (stopped) throw new IOException("stopped");
-                      try {
-                          proc.exitValue();
-                          throw new IOException("QEMU exited");
-                      } catch (IllegalThreadStateException running) { /* still running */ }
-                      if (f.exists()) {
-                          LocalSocket s = new LocalSocket();
-                          try {
-                              s.connect(new LocalSocketAddress(f.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
-                              return s;
-                          } catch (IOException notYet) { s.close(); }
-                      }
-                      Thread.sleep(100);
-                  }
-                  throw new IOException("QEMU socket did not appear");
-              }
-
-              private String log() {
-                  try {
-                      File f = new File(dir, "serial.log");
-                      long len = f.length();
-                      RandomAccessFile r = new RandomAccessFile(f, "r");
-                      byte[] b = new byte[(int) Math.min(len, 1200)];
-                      r.seek(len - b.length);
-                      r.readFully(b);
-                      r.close();
-                      return "\n\n" + new String(b, "UTF-8");
-                  } catch (Exception e) {
-                      return "";
-                  }
-              }
-
-              // ---- input: a single worker thread, so QMP is spoken to in order ----
-
-              private void run(final IOTask t) {
-                  if (stopped) return;
-                  try {
-                      io.execute(new Runnable() {
-                          public void run() {
-                              try { if (qmp != null) t.run(); } catch (IOException ignored) { }
-                          }
-                      });
-                  } catch (RejectedExecutionException ignored) { }
-              }
-
-              private interface IOTask { void run() throws IOException; }
-
-              public void touchDown(final int slot, final float x, final float y) {
-                  if (slot < 0 || slot > 9) return;
-                  final int id = nextId++;
-                  tracking[slot] = id;
-                  run(new IOTask() { public void run() throws IOException { qmp.down(slot, id, x, y); } });
-              }
-
-              public void touchMove(final int slot, float x, float y) {
-                  if (slot < 0 || slot > 9) return;
-                  synchronized (pos) {
-                      pos[slot][0] = x;
-                      pos[slot][1] = y;
-                      dirty[slot] = true;
-                      if (flushQueued) return;
-                      flushQueued = true;
-                  }
-                  run(new IOTask() {
-                      public void run() throws IOException {
-                          float[][] send = new float[10][];
-                          synchronized (pos) {
-                              flushQueued = false;
-                              for (int i = 0; i < 10; i++)
-                                  if (dirty[i]) { send[i] = pos[i].clone(); dirty[i] = false; }
-                          }
-                          for (int i = 0; i < 10; i++)
-                              if (send[i] != null) qmp.move(i, tracking[i], send[i][0], send[i][1]);
-                      }
-                  });
-              }
-
-              public void touchUp(final int slot, final boolean last) {
-                  if (slot < 0 || slot > 9) return;
-                  run(new IOTask() { public void run() throws IOException { qmp.up(slot, last); } });
-              }
-
-              public void key(final String qcode) {
-                  run(new IOTask() { public void run() throws IOException { qmp.key(qcode); } });
-              }
-
-              public void stop() {
-                  stopped = true;
-                  io.shutdownNow();
-                  try { if (vncSocket != null) vncSocket.close(); } catch (IOException ignored) { }
-                  try { if (qmpSocket != null) qmpSocket.close(); } catch (IOException ignored) { }
-                  if (proc != null) proc.destroy();
-              }
-          }
-          EOF_FILE
-
-      - name: Source - VmView
-        run: |
-          mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/VmView.java <<'EOF_FILE'
-          package r8q.test;
-
-          import android.content.Context;
-          import android.graphics.*;
-          import android.view.MotionEvent;
-          import android.view.View;
-
-          // Draws the virtual machine screen and forwards touches to the virtual touchscreen
-          public class VmView extends View {
-              private Bitmap bitmap;
-              private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-              private final RectF dst = new RectF();
-              private Vm vm;
-              private boolean hasFrame;
-              // boot logo / animation shown until the recovery draws its first real picture
-              private BootLogo logo;
-              private volatile boolean logoOn, realFrame;
-              private Bitmap logoBitmap;
-              private static final int MIN_LOGO_MS = 3500;
-
-              public VmView(Context c) {
-                  super(c);
-                  setBackgroundColor(Color.BLACK);
-              }
-
-              public void attach(Vm vm) { this.vm = vm; }
-
-              public boolean hasFrame() { return hasFrame; }
-
-              // Shows the logo; it ends when the VM draws a real (non-black, full size) frame
-              public void showLogo(BootLogo l) {
-                  if (l == null) return;
-                  logo = l;
-                  l.reset();
-                  logoOn = true;
-                  realFrame = false;
-                  final long start = System.currentTimeMillis();
-                  new Thread() {
-                      public void run() {
-                          while (logoOn) {
-                              Bitmap b = null;
-                              try { b = logo.next(); } catch (Throwable ignored) { }
-                              synchronized (VmView.this) { logoBitmap = b; }
-                              postInvalidate();
-                              long t = System.currentTimeMillis() - start;
-                              if ((realFrame && t >= MIN_LOGO_MS) || t > 120000) break;
-                              try { Thread.sleep(logo.frameDelayMs()); } catch (InterruptedException e) { return; }
-                          }
-                          logoOn = false;
-                          synchronized (VmView.this) { logoBitmap = null; }
-                          postInvalidate();
-                      }
-                  }.start();
-              }
-
-              public void hideLogo() { logoOn = false; }
-
-              private static boolean hasContent(int[] px) {
-                  for (int i = 0; i < px.length; i += 61) if ((px[i] & 0xffffff) != 0) return true;
-                  return false;
-              }
-
-              public void setFrame(int[] px, int w, int h) {
-                  if (logoOn && !realFrame && w == Machine.WIDTH && h == Machine.HEIGHT && hasContent(px))
-                      realFrame = true;
-                  synchronized (this) {
-                      if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h)
-                          bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                      bitmap.setPixels(px, 0, w, 0, 0, w, h);
-                      hasFrame = true;
-                  }
-                  postInvalidate();
-              }
-
-              @Override protected void onDraw(Canvas c) {
-                  Bitmap b;
-                  synchronized (this) { b = logoOn && logoBitmap != null ? logoBitmap : bitmap; }
-                  if (b == null) return;
-                  float s = Math.min(getWidth() / (float) b.getWidth(), getHeight() / (float) b.getHeight());
-                  float w = b.getWidth() * s, h = b.getHeight() * s;
-                  dst.set((getWidth() - w) / 2, (getHeight() - h) / 2, (getWidth() + w) / 2, (getHeight() + h) / 2);
-                  synchronized (this) { c.drawBitmap(b, null, dst, paint); }
-              }
-
-              private float nx(float x) { return Math.max(0, Math.min(1, (x - dst.left) / Math.max(1, dst.width()))); }
-              private float ny(float y) { return Math.max(0, Math.min(1, (y - dst.top) / Math.max(1, dst.height()))); }
-
-              @Override public boolean onTouchEvent(MotionEvent e) {
-                  if (logoOn) { // a tap skips the logo
-                      if (e.getActionMasked() == MotionEvent.ACTION_UP) logoOn = false;
-                      return true;
-                  }
-                  if (vm == null || bitmap == null) return true;
-                  int action = e.getActionMasked(), i = e.getActionIndex();
-                  switch (action) {
-                      case MotionEvent.ACTION_DOWN:
-                      case MotionEvent.ACTION_POINTER_DOWN:
-                          vm.touchDown(e.getPointerId(i), nx(e.getX(i)), ny(e.getY(i)));
-                          break;
-                      case MotionEvent.ACTION_MOVE:
-                          for (int k = 0; k < e.getPointerCount(); k++)
-                              vm.touchMove(e.getPointerId(k), nx(e.getX(k)), ny(e.getY(k)));
-                          break;
-                      case MotionEvent.ACTION_UP:
-                      case MotionEvent.ACTION_POINTER_UP:
-                          vm.touchUp(e.getPointerId(i), e.getPointerCount() == 1);
-                          break;
-                      case MotionEvent.ACTION_CANCEL:
-                          for (int k = e.getPointerCount() - 1; k >= 0; k--)
-                              vm.touchUp(e.getPointerId(k), k == 0);
-                          break;
-                  }
-                  return true;
-              }
-          }
-          EOF_FILE
-
-      - name: Source - MainActivity
-        run: |
-          mkdir -p app/src/r8q/test
-          cat > app/src/r8q/test/MainActivity.java <<'EOF_FILE'
-          package r8q.test;
-
-          import android.app.Activity;
-          import android.content.Intent;
-          import android.database.Cursor;
-          import android.graphics.Typeface;
-          import android.net.Uri;
-          import android.os.Bundle;
-          import android.provider.OpenableColumns;
-          import android.view.KeyEvent;
-          import android.view.View;
-          import android.view.WindowManager;
-          import android.widget.*;
-          import java.io.InputStream;
-
-          public class MainActivity extends Activity {
-              private TextView report, status;
-              private Button pick, start;
-              private CheckBox experimental;
-              private Spinner kernel;
-              private Button pickLogo;
-              private TextView logoInfo;
-              private BootLogo manualLogo;
-              private LinearLayout bar;
-              private View home;
-              private ImageAnalyzer.Result result;
-              private Uri lastUri;
-              private Vm vm;
-              private VmView screen;
-              private boolean fullscreen;
-
-              @Override protected void onCreate(Bundle state) {
-                  super.onCreate(state);
-                  LinearLayout box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setPadding(40, 80, 40, 40);
-                  pick = new Button(this);
-                  pick.setText("Select recovery image (img / zip / tar)");
-                  experimental = new CheckBox(this);
-                  experimental.setText("EXPERIMENTAL: try recoveries from any device");
-                  TextView note = new TextView(this);
-                  note.setTextSize(12);
-                  note.setText("Skips the r8q-only checks and also reads vendor_boot images and older or newer "
-                          + "boot header versions. The VM always uses its own generic kernel, never the one in the "
-                          + "image, so a successful start says nothing about the real device. Graphics and touch "
-                          + "only work with recoveries that use DRM graphics and standard input.");
-                  kernel = new Spinner(this);
-                  kernel.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item,
-                          new String[] {"Kernel: automatic (r8q kernel, or universal in experimental mode)",
-                                  "Kernel: r8q (the tested one)", "Kernel: universal (other devices)"}));
-                  pickLogo = new Button(this);
-                  pickLogo.setText("Pick a boot logo / animation (optional)");
-                  logoInfo = new TextView(this);
-                  logoInfo.setTextSize(12);
-                  start = new Button(this);
-                  start.setText("Start in virtual machine");
-                  start.setEnabled(false);
-                  report = new TextView(this);
-                  report.setTypeface(Typeface.MONOSPACE);
-                  report.setTextSize(13);
-                  report.setText("Select an r8q recovery image.\n\nThe image's own ramdisk runs in a QEMU virtual "
-                          + "machine. All disks are virtual, so nothing is ever written to your phone.");
-                  ScrollView scroll = new ScrollView(this);
-                  scroll.addView(report);
-                  box.addView(pick);
-                  box.addView(experimental);
-                  box.addView(note);
-                  box.addView(kernel);
-                  box.addView(pickLogo);
-                  box.addView(logoInfo);
-                  box.addView(start);
-                  box.addView(scroll);
-                  home = box;
-                  setContentView(home);
-
-                  pick.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) {
-                          Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                          i.addCategory(Intent.CATEGORY_OPENABLE);
-                          i.setType("*/*");
-                          startActivityForResult(i, 1);
-                      }
-                  });
-                  pickLogo.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) {
-                          Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                          i.addCategory(Intent.CATEGORY_OPENABLE);
-                          i.setType("*/*");
-                          startActivityForResult(i, 2);
-                      }
-                  });
-                  experimental.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                      public void onCheckedChanged(CompoundButton b, boolean checked) {
-                          if (lastUri != null) analyze(lastUri);
-                      }
-                  });
-                  start.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) { launch(); }
-                  });
-              }
-
-              private void launch() {
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setBackgroundColor(0xff000000);
-                  screen = new VmView(this);
-                  status = new TextView(this);
-                  status.setTextColor(0xffcccccc);
-                  status.setTextSize(12);
-                  status.setTypeface(Typeface.MONOSPACE);
-                  status.setPadding(20, 10, 20, 10);
-                  bar = new LinearLayout(this);
-                  bar.addView(button("Power", "power"), new LinearLayout.LayoutParams(0, -2, 1));
-                  bar.addView(button("Vol +", "volumeup"), new LinearLayout.LayoutParams(0, -2, 1));
-                  bar.addView(button("Vol -", "volumedown"), new LinearLayout.LayoutParams(0, -2, 1));
-                  Button full = new Button(this);
-                  full.setText("Full");
-                  full.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) { setFullscreen(true); }
-                  });
-                  bar.addView(full, new LinearLayout.LayoutParams(0, -2, 1));
-                  Button stop = new Button(this);
-                  stop.setText("Stop");
-                  stop.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) { close(); }
-                  });
-                  bar.addView(stop, new LinearLayout.LayoutParams(0, -2, 1));
-                  root.addView(screen, new LinearLayout.LayoutParams(-1, 0, 1));
-                  root.addView(status, new LinearLayout.LayoutParams(-1, -2));
-                  root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
-                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                  setContentView(root);
-
-                  vm = new Vm(this, new Vm.Listener() {
-                      public void onFrame(int[] pixels, int w, int h) {
-                          screen.setFrame(pixels, w, h);
-                          runOnUiThread(new Runnable() {
-                              public void run() { if (status != null) status.setText(""); }
-                          });
-                      }
-                      public void onStatus(final String text) {
-                          runOnUiThread(new Runnable() {
-                              public void run() {
-                                  if (status == null) return;
-                                  status.setText(text);
-                                  if (text.startsWith("Failed")) setFullscreen(false); // errors must be readable
-                              }
-                          });
-                      }
-                  });
-                  screen.attach(vm);
-                  int k = kernel.getSelectedItemPosition();
-                  boolean universal = k == 2 || (k == 0 && result.experimental);
-                  BootLogo logo = manualLogo != null ? manualLogo : result.logo;
-                  if (logo != null) screen.showLogo(logo);
-                  vm.start(result.ramdisk, universal ? "Image-universal" : "Image");
-              }
-
-              private Button button(String label, final String qcode) {
-                  Button b = new Button(this);
-                  b.setText(label);
-                  b.setOnClickListener(new View.OnClickListener() {
-                      public void onClick(View v) {
-                          if (vm != null) vm.key(qcode);
-                          if (screen != null && qcode.equals("power")) screen.hideLogo(); // wakes a blank screen
-                      }
-                  });
-                  return b;
-              }
-
-              // Full screen: system bars, status line and buttons are hidden. Volume Up leaves it.
-              private void setFullscreen(boolean on) {
-                  if (vm == null || fullscreen == on) return;
-                  fullscreen = on;
-                  bar.setVisibility(on ? View.GONE : View.VISIBLE);
-                  status.setVisibility(on ? View.GONE : View.VISIBLE);
-                  WindowManager.LayoutParams lp = getWindow().getAttributes();
-                  try { // draw under the camera cutout (API 28+); ignored on older versions
-                      WindowManager.LayoutParams.class.getField("layoutInDisplayCutoutMode").setInt(lp, on ? 1 : 0);
-                  } catch (Exception ignored) { }
-                  getWindow().setAttributes(lp);
-                  applySystemUi();
-                  if (on) Toast.makeText(this, "Full screen: Volume Up exits, Volume Down = VM power button",
-                          Toast.LENGTH_LONG).show();
-              }
-
-              private void applySystemUi() {
-                  getWindow().getDecorView().setSystemUiVisibility(!fullscreen ? View.SYSTEM_UI_FLAG_VISIBLE
-                          : View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                          | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-              }
-
-              @Override public void onWindowFocusChanged(boolean hasFocus) {
-                  super.onWindowFocusChanged(hasFocus);
-                  if (hasFocus && fullscreen) applySystemUi();
-              }
-
-              private void close() {
-                  setFullscreen(false);
-                  if (vm != null) vm.stop();
-                  vm = null;
-                  screen = null;
-                  status = null;
-                  bar = null;
-                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                  setContentView(home);
-              }
-
-              @Override protected void onDestroy() {
-                  if (vm != null) vm.stop();
-                  super.onDestroy();
-              }
-
-              @Override protected void onActivityResult(int code, int res, Intent data) {
-                  if (res != RESULT_OK || data == null) return;
-                  if (code == 2) { loadLogo(data.getData()); return; }
-                  if (code != 1) return;
-                  lastUri = data.getData();
-                  analyze(lastUri);
-              }
-
-              private void loadLogo(final Uri uri) {
-                  new Thread() {
-                      public void run() {
-                          BootLogo l = null;
-                          String msg;
-                          try (InputStream in = getContentResolver().openInputStream(uri)) {
-                              java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
-                              byte[] buf = new byte[65536];
-                              for (int n; (n = in.read(buf)) > 0; ) {
-                                  o.write(buf, 0, n);
-                                  if (o.size() > 96 * 1024 * 1024) throw new java.io.IOException("File too large");
-                              }
-                              l = BootLogo.fromFile(name(uri), o.toByteArray());
-                              msg = l == null ? "Not a picture, bootanimation.zip or up_param.bin - ignored."
-                                      : "Chosen: " + l.describe();
-                          } catch (Exception | OutOfMemoryError e) {
-                              msg = "Could not read the file: " + e.getMessage();
-                          }
-                          final BootLogo got = l;
-                          final String text = msg;
-                          runOnUiThread(new Runnable() {
-                              public void run() {
-                                  if (got != null) manualLogo = got;
-                                  logoInfo.setText(text);
-                              }
-                          });
-                      }
-                  }.start();
-              }
-
-              private void analyze(final Uri uri) {
-                  final boolean exp = experimental.isChecked();
-                  pick.setEnabled(false);
-                  start.setEnabled(false);
-                  report.setText("Inspecting...");
-                  new Thread() {
-               - uses: actions/upload-artifact@v7
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          JAR="$ANDROID_HOME/platforms/$(ls "$ANDROID_HOME/platforms" | grep -E '^android-[0-9]+$' | sort -V | tail -1)/android.jar"
+          mkdir -p build/classes build/dex out
+          cp /usr/share/java/xz.jar build/xz.jar
+          zip -q -d build/xz.jar 'META-INF/versions/*' || true
+          "$BT/aapt2" link -o build/unsigned.apk -I "$JAR" --manifest app/AndroidManifest.xml -A app/assets
+          javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR:build/xz.jar" -d build/classes app/src/r8q/test/*.java
+          "$BT/d8" --min-api 26 --lib "$JAR" --output build/dex $(find build/classes -name '*.class') build/xz.jar
+          (cd build/dex && zip -q ../unsigned.apk classes*.dex)
+          (cd native && zip -q -r ../build/unsigned.apk lib)
+          "$BT/zipalign" -f 4 build/unsigned.apk build/aligned.apk
+          # A new test key is made on every build: uninstall the old app before updating
+          keytool -genkeypair -keystore build/debug.jks -storepass android -keypass android \
+            -alias debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug"
+          "$BT/apksigner" sign --ks build/debug.jks --ks-pass pass:android --key-pass pass:android \
+            --out out/recovery-emulator.apk build/aligned.apk
+          "$BT/apksigner" verify out/recovery-emulator.apk
+          ls -l out
+
+      - uses: actions/upload-artifact@v7
         with:
           name: recovery-emulator
           path: out/recovery-emulator.apk
